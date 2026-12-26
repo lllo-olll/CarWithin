@@ -1397,6 +1397,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         receiver.onCarLinkState = { [weak self] message in
             guard let self, self.running, self.outputMode == .carLinkDirect else { return }
+            // LS6 V13-Remote：只回传协商/Playing 阶段编号，不回传消息内容。
+            if message == CWL("CarLink 投屏会话已建立。") {
+                LS6RemoteAgent.handoff?.transition(6)
+            } else if message == CWL("正在协商 CarLink 投屏…") {
+                LS6RemoteAgent.handoff?.transition(4)
+            }
             self.updateCarLinkStatus(message)
         }
         receiver.onCarLinkPairing = { [weak self] request, id in self?.presentCarLinkPairing(request, id: id) }
@@ -5715,6 +5721,7 @@ extension ReceiverViewController {
     }
 
     private func clearVehicleHandoff() {
+        LS6RemoteAgent.handoff?.transition(9)
         receiver.onVehicleEvent = nil
         carLinkHandoff?.pendingPIN?.clear()
         carLinkHandoff?.bootstrapConnection.stop()
