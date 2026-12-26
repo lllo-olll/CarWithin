@@ -120,7 +120,8 @@ nextAction/stageAgeMs`；state 整数表同步 `stepMode/stepStage/stepPaused/st
 | replyTimeoutSec | int 3–30 | 10 | LS6.json（等写响应/回复/订阅） |
 | wifiJoinTimeoutSec | int 10–60 | 20 | Wi-Fi 取址（交接约 12s，保留余量） |
 | autoRetry | bool | true | 本轮失败后自动快速重试下一轮 |
-| retryIntervalMs | int 200–10000 | 1000 | 自动重试间隔 |
+| retryIntervalMs | int 200–10000 | 1000 | 自动重试间隔（每轮重试前重新扫描刷新候选，扫描计入节奏） |
+| candidateMaxAgeSec | int 3–60 | 15 | 候选最大年龄，超龄先扫描刷新再连 |
 | stuckThresholdSec | int 5–60 | 10 | 卡顿判定阈值 |
 | requestKind | int 1001/1002 | 1002 | 下一轮建链 |
 | comparisonDelayMs | int -1…5000 | -1 | 建链 delay |

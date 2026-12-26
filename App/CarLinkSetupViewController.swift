@@ -379,7 +379,10 @@ final class CarLinkSetupViewController: UITableViewController {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.remoteAgent != nil, !self.discovery.busy,
                       self.network == nil, !self.finished else { return }
-                self.startRemoteRound(command)
+                // 每轮重试前重新扫描刷新候选：旧外设连必超时（实测候选
+                // 年龄 88s→97s 全轮 BLE 连接超时）。扫描计入重试节奏，
+                // retryIntervalMs 仍为轮间间隔。
+                self.startRemoteRound(command, refreshCandidate: true)
             }
         }
         agent.onParamsApplied = { [weak self] version in
@@ -456,7 +459,7 @@ final class CarLinkSetupViewController: UITableViewController {
         return snap
     }
 
-    private func startRemoteRound(_ command: LS6RemoteCommand) {
+    private func startRemoteRound(_ command: LS6RemoteCommand, refreshCandidate: Bool = false) {
         guard !finished, !discovery.busy, !joining, network == nil,
               discovery.bluetoothReady, remoteCount < LS6RemoteParams.int("maxRounds"),
               command.kind == 1001 || command.kind == 1002,
@@ -465,17 +468,36 @@ final class CarLinkSetupViewController: UITableViewController {
         // 手动选中/上次选中的旧快照：重新扫描会清空外设表，旧快照 id
         // 不在表中会被判过期，哪怕新候选刚发现几秒。remoteVehicle 仅在
         // 仍对应当前外设表中的候选时才优先（Agent op4 显式选车）。
-        let locked = remoteVehicle.flatMap { v in
-            discovery.devices.first { $0.id == v.id && discovery.hasPeripheral($0.id) }
-        }
-        guard let target = locked ?? discovery.freshestCandidate else {
-            // 无候选：一键到底——自动扫描，发现即连，不用 Agent 分两步掐时间。
+        let maxAgeMs = LS6RemoteParams.int("candidateMaxAgeSec") * 1000
+        let freshestAgeMs = discovery.freshestCandidateAgeMs
+        // 候选陈旧判定：重试轮强制刷新，或最新候选年龄超阈值（默认 15s）。
+        // 陈旧候选不直接连——先清除 Agent 锁定、重新扫描（清空外设表），
+        // 发现新鲜广播即连。实测不刷新时锁定候选年龄 88s→97s，12 轮全超时。
+        if refreshCandidate || freshestAgeMs < 0 || freshestAgeMs > maxAgeMs {
             if pendingRemoteAutoConnect == nil {
                 pendingRemoteAutoConnect = command
                 pendingRemoteAutoDeadline = ProcessInfo.processInfo.systemUptime + 12
                 remoteLastState = 7
+                remoteVehicle = nil // 清除 Agent 锁定旧候选
+                discovery.recordNetworkStep("[LS6-Remote] \(refreshCandidate ? "重试前" : "候选陈旧（年龄\(freshestAgeMs)ms>\(maxAgeMs)ms）")重新扫描刷新候选，发现即连")
+                discovery.startScan() // 清空旧候选与外设表
+                scheduleRemoteAutoConnectCheck()
+            }
+            return
+        }
+        let locked = remoteVehicle.flatMap { v in
+            discovery.devices.first { $0.id == v.id && discovery.hasPeripheral($0.id)
+                && (ProcessInfo.processInfo.systemUptime - $0.lastSeenAt) * 1000 <= Double(maxAgeMs) }
+        }
+        guard let target = locked ?? discovery.freshestCandidate else {
+            // 理论不可达（上方已处理无候选）；保留兜底走扫描路径。
+            if pendingRemoteAutoConnect == nil {
+                pendingRemoteAutoConnect = command
+                pendingRemoteAutoDeadline = ProcessInfo.processInfo.systemUptime + 12
+                remoteLastState = 7
+                remoteVehicle = nil
                 discovery.recordNetworkStep("[LS6-Remote] 无候选，自动扫描并等待发现即连")
-                if !discovery.scanning { discovery.startScan() }
+                discovery.startScan()
                 scheduleRemoteAutoConnectCheck()
             }
             return
@@ -506,7 +528,7 @@ final class CarLinkSetupViewController: UITableViewController {
                     guard let self, self.remoteAgent != nil, !self.discovery.busy,
                           self.network == nil, !self.finished,
                           let command = self.lastRemoteCommand else { return }
-                    self.startRemoteRound(command)
+                    self.startRemoteRound(command, refreshCandidate: true)
                 }
             }
         }
@@ -525,8 +547,18 @@ final class CarLinkSetupViewController: UITableViewController {
             } else if ProcessInfo.processInfo.systemUptime >= self.pendingRemoteAutoDeadline {
                 self.pendingRemoteAutoConnect = nil
                 self.remoteLastState = 7
-                self.discovery.recordNetworkStep("[LS6-Remote] 自动扫描 12 秒未发现候选，本轮放弃")
+                self.remoteCount += 1 // 扫描无果也计一轮，避免无限扫描
+                self.discovery.recordNetworkStep("[LS6-Remote] 自动扫描 12 秒未发现候选，本轮放弃（\(self.remoteCount)/\(LS6RemoteParams.int("maxRounds"))）")
                 self.remoteAgent?.refreshNow()
+                if !self.stepMode, LS6RemoteParams.bool("autoRetry"),
+                   self.remoteCount < LS6RemoteParams.int("maxRounds") {
+                    let delay = Double(LS6RemoteParams.int("retryIntervalMs")) / 1000
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self, self.remoteAgent != nil, !self.discovery.busy,
+                              self.network == nil, !self.finished else { return }
+                        self.startRemoteRound(command, refreshCandidate: true)
+                    }
+                }
             } else {
                 self.scheduleRemoteAutoConnectCheck()
             }
