@@ -1,4 +1,4 @@
-name: LS6 Link V12
+name: LS6 Link V13
 on:
   workflow_dispatch:
   push:
@@ -47,13 +47,13 @@ jobs:
           mkdir -p build/package/Payload
           ditto "$app" build/package/Payload/TDSCarKit.app
           cd build/package
-          zip -qry ../LS6-Link-12-unsigned.ipa Payload
+          zip -qry ../LS6-Link-13-unsigned.ipa Payload
           cd ..
-          unzip -tq LS6-Link-12-unsigned.ipa
+          unzip -tq LS6-Link-13-unsigned.ipa
           shasum -a 256 *.ipa > SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: LS6-Link-12-unsigned-${{ matrix.os }}
+          name: LS6-Link-13-unsigned-${{ matrix.os }}
           retention-days: 7
           path: |
             build/*.ipa

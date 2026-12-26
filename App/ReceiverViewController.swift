@@ -376,8 +376,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private lazy var ls6PinSwitch: UISwitch = {
         let toggle = UISwitch()
         // LS6 V10：默认开（强制询问连接码），用户关过才保持关
-        toggle.isOn = UserDefaults.standard.object(forKey: "ls6AskPin") == nil
-            || UserDefaults.standard.bool(forKey: "ls6AskPin")
+        toggle.isOn = UserDefaults.standard.bool(forKey: "ls6AskPin")
         toggle.addAction(UIAction { [weak toggle] _ in
             guard let toggle = toggle else { return }
             UserDefaults.standard.set(toggle.isOn, forKey: "ls6AskPin")
@@ -5780,7 +5779,7 @@ extension ReceiverViewController {
             SettingsSection(CWL("智己 LS6 · 蓝牙连接"), footer: CWL("智己 LS6 兼容测试。停车后按提示配对。蓝牙自动交接固定为 1280×640。已加入接收端网络时，也可返回首页启动局域网直连。"), [
                 .action(CWL("蓝牙搜索并连接车机"), icon: ("antenna.radiowaves.left.and.right", .systemBlue)) { [weak self] in self?.openVehicleSetup() }
             ]),
-            SettingsSection("LS6 V12 · 连接模式", footer: "默认模式 3（先请求·热点，V9 实车过 BLE 门的模式），在蓝牙搜索页顶部可改 1–6 并记住选择。强制连接码默认开：不走快速认证，单变量验证认证结果码 3。仍失败时点清除配对信任记录再重试。清除只删本地车机公钥候选，不动证书身份。", [
+            SettingsSection("LS6 V13 · 连接模式", footer: "默认模式 3（先请求·热点，V9 实车过 BLE 门的模式），在蓝牙搜索页顶部可改 1–6 并记住选择。强制连接码默认关（V9 基线）：有信任先快速认证，被拒自动降级询问连接码；连接码在认证需要时弹窗，不提前预问。仍失败时点清除配对信任记录再重试。清除只删本地车机公钥候选，不动证书身份。", [
                 .control("已有记录也询问连接码", icon: ("number", .systemBlue), ls6PinSwitch),
                 .action("清除配对信任记录", icon: ("trash", .systemRed)) { [weak self] in self?.clearLS6PairingTrust() }
             ]),

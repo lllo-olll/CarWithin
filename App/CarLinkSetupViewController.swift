@@ -56,7 +56,7 @@ final class CarLinkSetupViewController: UITableViewController {
         discovery.requestBeforeSubscription = index >= 2
         discovery.ls6Wait = index >= 4
         UserDefaults.standard.set(index, forKey: "ls6ModeIndex")
-        discovery.recordNetworkStep("[LS6 V12] 模式" + String(index + 1) + " · " + modeLabels[index])
+        discovery.recordNetworkStep("[LS6 V13] 模式" + String(index + 1) + " · " + modeLabels[index])
     }
      // 仅改变下一轮 BLE 请求，不重发当前请求。
 
@@ -83,7 +83,7 @@ final class CarLinkSetupViewController: UITableViewController {
             ? 2 : min(5, max(0, UserDefaults.standard.integer(forKey: "ls6ModeIndex")))
         requestControl.addTarget(self, action: #selector(requestChanged), for: .valueChanged)
         applyLS6Mode()
-        discovery.recordNetworkStep("LS6 V12，实际蓝牙顺序见本轮 GATT 日志")
+        discovery.recordNetworkStep("LS6 V13，实际蓝牙顺序见本轮 GATT 日志")
         // @Published 在赋值前通知；下一轮主队列读取，避免表格显示旧状态。
         discovery.$status.sink { [weak self] _ in self?.refreshSoon() }.store(in: &observations)
         // RSSI 重复广播不改变可选设备，避免 reloadData 取消正在进行的行点击。
@@ -196,46 +196,24 @@ final class CarLinkSetupViewController: UITableViewController {
         pendingPIN = nil
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
             .appendingPathComponent("CarLinkDirect", isDirectory: true)
-        // LS6 V10：默认强制询问连接码，不走快速认证；开关关掉才恢复 V9 行为。
-        // 这样单变量验证"结果码 3 是否由旧信任候选导致"。
-        let ls6AskPin = UserDefaults.standard.object(forKey: "ls6AskPin") == nil
-            || UserDefaults.standard.bool(forKey: "ls6AskPin")
+        // LS6 V13：恢复 V9 默认（强制询问连接码默认关）；连接码不在 BLE 前预问，
+        // 改为协议库认证需要时按需弹窗（ReceiverViewController.presentCarLinkPairing），
+        // 避免 MiAuto 30 秒刷新使预问的码在认证前过期。快速认证被拒时协议库
+        // 自动降级完整认证并请求连接码（V11 补丁）。
+        let ls6AskPin = UserDefaults.standard.bool(forKey: "ls6AskPin")
+        var ls6Migrated = false
+        if let root {
+            ls6Migrated = (try? CarLinkPairingStore.prepareDirectory(
+                root: root, vehicleID: device.id))?.migratedLegacyPeer ?? false
+        }
         let ls6HasTrust = root.map { CarLinkPairingStore.hasStoredPeer(root: $0, vehicleID: device.id) } ?? false
-        discovery.recordNetworkStep("[LS6 V12 认证诊断] 本地信任记录存在=\(ls6HasTrust)，强制询问连接码=\(ls6AskPin)")
-        if !ls6AskPin, ls6HasTrust {
+        discovery.recordNetworkStep("[LS6 V13 认证诊断] 本地信任记录存在=\(ls6HasTrust)，强制询问连接码=\(ls6AskPin)，已迁移历史全局信任=\(ls6Migrated)，广播身份可解析=\(device.identity != nil)")
+        if ls6HasTrust {
             discovery.recordNetworkStep("已有本地车机信任候选，先尝试协议快速认证；若对端要求连接码仍弹窗输入")
-            discovery.requestNetwork(device)
-            return
+        } else {
+            discovery.recordNetworkStep("无本地信任，连接码将在认证需要时弹窗输入，不提前预问")
         }
-        discovery.stopScan()
-        let alert = UIAlertController(title: "准备 CarLink 连接码",
-            message: "车机已有六位码时可提前输入。车机还没显示码，请点「稍后输入」。此窗口不会让车机生成新码。", preferredStyle: .alert)
-        let connect = UIAlertAction(title: "开始连接", style: .default) { [weak self, weak alert] _ in
-            guard let self, !self.finished, !self.discovery.busy,
-                  let value = alert?.textFields?.first?.text,
-                  let input = CarLinkPendingPIN(value, vehicleID: device.id, now: ProcessInfo.processInfo.systemUptime) else { return }
-            alert?.textFields?.first?.text = nil
-            self.pendingPIN = input
-            self.discovery.recordNetworkStep("用户已在 BLE 建链前准备本轮连接码；只保留内存，不记录内容")
-            self.discovery.requestNetwork(device)
-        }
-        connect.isEnabled = false
-        alert.addTextField { field in
-            field.keyboardType = .numberPad
-            field.isSecureTextEntry = true
-            field.addAction(UIAction { [weak field, weak connect] _ in
-                let bytes = field?.text?.utf8 ?? "".utf8
-                connect?.isEnabled = bytes.count == 6 && bytes.allSatisfy { (48...57).contains($0) }
-            }, for: .editingChanged)
-        }
-        alert.addAction(connect)
-        alert.addAction(UIAlertAction(title: "稍后输入", style: .default) { [weak self] _ in
-            guard let self, !self.finished, !self.discovery.busy else { return }
-            self.discovery.recordNetworkStep("用户选择配对时再输入连接码；未预存输入")
-            self.discovery.requestNetwork(device)
-        })
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        present(alert, animated: true)
+        discovery.requestNetwork(device)
     }
 
     /// 临时失去活跃状态只记录，不据此猜测出现了蓝牙配对弹窗，也不重启等待期限。
