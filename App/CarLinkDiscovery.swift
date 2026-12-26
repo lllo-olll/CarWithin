@@ -13,6 +13,9 @@ struct CarLinkCandidate: Identifiable {
     let rssi: Int
     /// 身份解析失败时为 nil；有服务广播也可能是 CarLink 候选。
     let identity: CarLinkIdentity?
+    /// 最近一次收到该候选广播的单调时钟秒数（systemUptime）；重复广播刷新。
+    /// 远程路径以此判定新鲜度，不用 UI 快照的生成时间。
+    var lastSeenAt: TimeInterval = 0
 }
 
 /// 扫描、GATT 检查和 BLE 网络引导；由建链页面连接网络，再交回本机 CarPlay 输出。
@@ -203,6 +206,20 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
         status = "扫描结束：\(devices.count) 个候选设备"
         record("扫描结束")
     }
+
+    /// 最新发现（lastSeenAt 最大，相同取信号强）的候选；远程 op1 自动选用，
+    /// 不依赖用户手动选中或上次选中，避免旧快照 id 已不在外设表中被判过期。
+    var freshestCandidate: CarLinkCandidate? {
+        devices.filter { peripherals[$0.id] != nil }
+            .max { ($0.lastSeenAt, $0.rssi) < ($1.lastSeenAt, $1.rssi) }
+    }
+    /// 最新候选距今毫秒；无候选为 -1。供远程状态回传判断新鲜度。
+    var freshestCandidateAgeMs: Int {
+        guard let c = freshestCandidate else { return -1 }
+        return min(3600000, max(0, Int((ProcessInfo.processInfo.systemUptime - c.lastSeenAt) * 1000)))
+    }
+    /// 候选 id 当前是否仍在外设表中（重新扫描会清空外设表，旧快照随之失效）。
+    func hasPeripheral(_ id: UUID) -> Bool { peripherals[id] != nil }
 
     /// 用户明确选中外设后才连接；连接成功仅开始 GATT 检查，不代表 CarLink 配对成功。
     func inspect(_ device: CarLinkCandidate) {
@@ -475,7 +492,8 @@ extension CarLinkDiscovery: CBCentralManagerDelegate {
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
                 ?? "CarLink 候选车机（未广播名称）",
             rssi: RSSI.intValue,
-            identity: identityData.flatMap { CarLinkIdentity(advertisement: $0) }
+            identity: identityData.flatMap { CarLinkIdentity(advertisement: $0) },
+            lastSeenAt: ProcessInfo.processInfo.systemUptime
         )
         if let index = devices.firstIndex(where: { $0.id == device.id }) {
             devices[index] = device

@@ -201,7 +201,7 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
         ["state": 0, "kind": 0, "delay": 0, "elapsed": 0, "sent": -1, "write": -1,
          "sub": -1, "subcode": -1, "first": -1, "size": 0, "bytes": 0, "count": 0,
          "error": -1, "ble": 0, "devices": 0, "rssi": 0, "mode": 0, "round": 0,
-         "net": 0, "stage": 0, "diag": 0]
+         "net": 0, "stage": 0, "diag": 0, "candidateAgeMs": -1]
     }
 
     // MARK: - 生命周期

@@ -28,13 +28,17 @@ v1 临时 ticket 机制保留兼容（admin 生成，32 位，限时）。
   "ack": 12,
   "state": {"state":1,"ble":2,"devices":1,"rssi":-55,"mode":3,"round":2,
             "net":0,"kind":1002,"diag":40,"paramsVersion":5,"maxRounds":6,
-            "elapsed":3200,"error":-1},
+            "elapsed":3200,"error":-1,"candidateAgeMs":1200},
   "paramsVersion": 5,
   "params": {"mode":3,"subscribeMs":-1},
   "events": ["脱敏事件摘要…"],
   "logTail": ["脱敏日志尾部…"]
 }
 ```
+
+`candidateAgeMs` 为最新发现候选距今毫秒（无候选 -1），供 Agent 判断
+新鲜度。op1 自动选用最新发现候选（Agent op4 锁定且仍有效时优先）；
+无候选时自动扫描、发现即连（一键到底，25 秒未发现放弃）。
 
 只回传元数据：不含连接码、SSID、Wi-Fi 口令、密钥、身份文件；
 日志尾部抹掉 IPv4 末段与 6 位数字串。
