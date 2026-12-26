@@ -66,6 +66,24 @@ v1 临时 ticket 机制保留兼容（admin 生成，32 位，限时）。
 | 9 | 清除配对信任 | — |
 | 10 | 拉日志尾部 | — |
 | 11 | 重置参数为默认 | — |
+| 12 | 步进推进下一步 | — |
+| 13 | 刷新状态（立即回传完整状态+日志尾部） | — |
+| 14 | 重试当前阶段 | — |
+| 15 | 跳过当前阶段（能跳的） | — |
+| 16 | 重新扫描刷新候选 | — |
+
+admin 命名动作：`{"op":"advance"|"refresh"|"retry"|"skip"|"rescan"}` 等价 op 12–16。
+
+## 步进模式 stepMode
+
+参数 `stepMode`（bool，默认 false）远程开启。开启后阶段边界暂停等 Agent 指令，
+不自动推进。状态回传信封增加 `step` 对象：`stepMode/stage/stageName/paused/
+nextAction/stageAgeMs`；state 整数表同步 `stepMode/stepStage/stepPaused/stageAgeMs`。
+阶段：0 idle、1 scan、2 ble（连接/写请求/订阅/等回复）、3 wifi、4 auth、
+5 negotiating、6 playing、7 done。
+真暂停边界：发起 BLE 建链轮次前（op1 排队，op12 开始）、取得网络参数后
+加入 Wi-Fi 前（op12 加入、op14 重试加入、op15 按已手动加入跳过）。
+认证/协商在协议库与主界面内，无真暂停：op13 刷新、op7 停轮后重开。
 
 未知 op 只确认不执行。
 
@@ -79,6 +97,7 @@ v1 临时 ticket 机制保留兼容（admin 生成，32 位，限时）。
 | bootstrapTimeoutSec | int 10–60 | 30 | LS6.json timeoutSeconds |
 | requestKind | int 1001/1002 | 1002 | 下一轮建链 |
 | comparisonDelayMs | int -1…5000 | -1 | 建链 delay |
+| stepMode | bool | false | 步进模式阶段暂停 |
 | askPin | bool | false | UserDefaults ls6AskPin |
 | negotiationTimeoutSec | int 5–120 | 30 | env LS6_NEG_TIMEOUT_SECS（Rust） |
 | dialEnabled | bool | true | env LS6_DIAL_ENABLED（Rust） |

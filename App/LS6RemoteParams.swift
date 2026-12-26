@@ -29,7 +29,7 @@ enum LS6RemoteParams {
     ]
     static let boolDefaults: [String: Bool] = [
         "keepWaitingOnError10": true, "askPin": false,
-        "dialEnabled": true, "audioEnabled": false,
+        "dialEnabled": true, "audioEnabled": false, "stepMode": false,
     ]
 
     static var version: Int { UserDefaults.standard.integer(forKey: versionKey) }

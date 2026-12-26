@@ -57,6 +57,14 @@ final class CarLinkSetupViewController: UITableViewController {
     private var remoteCount = 0
     private var remoteRoundStarted: TimeInterval = 0
     private var remoteLastState = 0
+    // 步进模式（stepMode 远程开关，默认关）：阶段边界暂停等 Agent 指令。
+    // stage: 0空闲 1扫描 2 BLE建链(连接/写/订阅/等回复) 3加Wi-Fi 4配对认证 5协商 6播放 7结束/失败
+    private var stepStage = 0
+    private var stepPaused = false
+    private var stepStageSince: TimeInterval = 0
+    private var stepPendingRound: LS6RemoteCommand?
+    private var stepPendingNetwork: CarLinkNetworkBootstrap?
+    private var stepMode: Bool { LS6RemoteParams.bool("stepMode") }
     private let requestControl = UISegmentedControl(items: ["1", "2", "3", "4", "5", "6"])
     private let modeLabels = ["先订阅 · 热点", "先订阅 · 直连", "先请求 · 热点（原版）", "先请求 · 直连", "配置实验 · 热点", "配置实验 · 直连"]
     private func applyLS6Mode() {
@@ -131,6 +139,14 @@ final class CarLinkSetupViewController: UITableViewController {
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.finished, !self.joining, !self.autoJoinAttempted,
                       UIApplication.shared.applicationState == .active, self.network != nil else { return }
+                if self.stepMode && self.remoteAgent != nil {
+                    // 真暂停边界：已取得网络参数，加入 Wi-Fi 前等 Agent 推进(op12)。
+                    self.stepPendingNetwork = parameters
+                    self.setStepStage(3, paused: true)
+                    self.discovery.recordNetworkStep("[LS6-Remote 步进] 已取得网络参数，暂停等待推进加入 Wi-Fi")
+                    self.remoteAgent?.refreshNow()
+                    return
+                }
                 self.autoJoinAttempted = true
                 self.discovery.recordNetworkStep("有效参数已交付，准备按签名权限加入协商网络；BLE 保持中=\(self.discovery.isHoldingNetworkConnection)")
                 self.join(parameters)
@@ -336,6 +352,7 @@ final class CarLinkSetupViewController: UITableViewController {
         agent.logTailProvider = { [weak self] in
             Array((self?.discovery.events ?? []).suffix(60)).map(Self.redactRemoteLog)
         }
+        agent.stepInfoProvider = { [weak self] in self?.stepInfo() ?? [:] }
         agent.onParamsApplied = { [weak self] version in
             guard let self else { return }
             self.requestControl.selectedSegmentIndex = LS6RemoteParams.int("mode") - 1
@@ -387,6 +404,11 @@ final class CarLinkSetupViewController: UITableViewController {
         snap["diag"] = discovery.events.count
         snap["paramsVersion"] = LS6RemoteParams.version
         snap["maxRounds"] = LS6RemoteParams.int("maxRounds")
+        snap["stepMode"] = stepMode ? 1 : 0
+        snap["stepStage"] = stepStage
+        snap["stepPaused"] = stepPaused ? 1 : 0
+        snap["stageAgeMs"] = stepStageSince > 0
+            ? min(3600000, max(0, Int((ProcessInfo.processInfo.systemUptime - stepStageSince) * 1000))) : 0
         if remoteRound {
             snap["state"] = discovery.busy ? 1 : remoteLastState
             snap["elapsed"] = min(120000, max(0, Int(
@@ -397,37 +419,130 @@ final class CarLinkSetupViewController: UITableViewController {
         return snap
     }
 
+    private func startRemoteRound(_ command: LS6RemoteCommand) {
+        guard !finished, !discovery.busy, !joining, network == nil,
+              discovery.bluetoothReady, remoteCount < LS6RemoteParams.int("maxRounds"),
+              command.kind == 1001 || command.kind == 1002,
+              (-1...5000).contains(command.delay) else { return }
+        let target = remoteVehicle
+            ?? displayedDevices.max(by: { $0.rssi < $1.rssi })
+        guard let target else {
+            remoteLastState = 7
+            discovery.startScan()
+            return
+        }
+        remoteVehicle = target
+        remoteCount += 1
+        remoteRound = true
+        remoteLastState = 1
+        remoteRoundStarted = ProcessInfo.processInfo.systemUptime
+        autoJoinAttempted = false
+        discovery.requestKind = command.kind
+        // delay=4999 为旧协议的先订阅兼容顺序；其余先请求并错误 10 继续等待。
+        discovery.requestBeforeSubscription = command.delay != 4999
+        discovery.ls6Wait = command.delay != 4999
+        prepareConnection(target)
+        if !discovery.busy {
+            remoteRound = false
+            remoteLastState = 7
+        }
+    }
+
+
+    // MARK: - 步进模式
+
+    private func setStepStage(_ stage: Int, paused: Bool) {
+        if stage != stepStage { stepStageSince = ProcessInfo.processInfo.systemUptime }
+        stepStage = stage
+        stepPaused = paused
+    }
+
+    private func stepInfo() -> [String: Any] {
+        let names = ["idle", "scan", "ble", "wifi", "auth", "negotiating", "playing", "done"]
+        let next: String
+        if stepPaused && stepPendingRound != nil { next = "advance_start_round" }
+        else if stepPaused && stepPendingNetwork != nil { next = "advance_join_wifi" }
+        else if discovery.busy { next = "wait_or_stop_round" }
+        else if network != nil { next = "auth_negotiation_in_receiver" }
+        else if displayedDevices.isEmpty { next = "rescan" }
+        else { next = "start_round" }
+        return [
+            "stepMode": stepMode, "stage": stepStage,
+            "stageName": names.indices.contains(stepStage) ? names[stepStage] : "unknown",
+            "paused": stepPaused, "nextAction": next,
+            "stageAgeMs": stepStageSince > 0
+                ? min(3600000, max(0, Int((ProcessInfo.processInfo.systemUptime - stepStageSince) * 1000))) : 0,
+        ]
+    }
+
+    private func advanceStep() {
+        if let pending = stepPendingRound {
+            stepPendingRound = nil
+            setStepStage(2, paused: false)
+            discovery.recordNetworkStep("[LS6-Remote 步进] 推进：开始 BLE 建链轮次")
+            startRemoteRound(pending)
+        } else if let parameters = stepPendingNetwork {
+            stepPendingNetwork = nil
+            setStepStage(3, paused: false)
+            autoJoinAttempted = true
+            discovery.recordNetworkStep("[LS6-Remote 步进] 推进：加入车机 Wi-Fi")
+            join(parameters)
+        } else {
+            discovery.recordNetworkStep("[LS6-Remote 步进] 推进指令到达，但当前无暂停边界")
+            remoteAgent?.refreshNow()
+        }
+    }
+
+    private func retryStep() {
+        if let parameters = stepPendingNetwork {
+            stepPendingNetwork = nil
+            setStepStage(3, paused: false)
+            autoJoinAttempted = true
+            discovery.recordNetworkStep("[LS6-Remote 步进] 重试：重新加入车机 Wi-Fi")
+            join(parameters)
+        } else if !discovery.busy && network == nil {
+            setStepStage(1, paused: false)
+            discovery.stopScan()
+            discovery.startScan()
+            discovery.recordNetworkStep("[LS6-Remote 步进] 重试：重新扫描")
+            remoteAgent?.refreshNow()
+        } else {
+            discovery.recordNetworkStep("[LS6-Remote 步进] 当前阶段在协议库内，无法原地重试；可停轮后重开")
+            remoteAgent?.refreshNow()
+        }
+    }
+
+    private func skipStep() {
+        if let parameters = stepPendingNetwork {
+            // 跳过自动加入：按已手动加入处理，直接取址继续。
+            stepPendingNetwork = nil
+            setStepStage(4, paused: false)
+            discovery.recordNetworkStep("[LS6-Remote 步进] 跳过自动加入 Wi-Fi，按已加入继续取址")
+            confirmManualJoin(parameters)
+        } else if stepPendingRound != nil {
+            stepPendingRound = nil
+            setStepStage(0, paused: false)
+            discovery.recordNetworkStep("[LS6-Remote 步进] 跳过排队的建链轮次")
+            remoteAgent?.refreshNow()
+        } else {
+            discovery.recordNetworkStep("[LS6-Remote 步进] 当前阶段不可跳过")
+            remoteAgent?.refreshNow()
+        }
+    }
+
     private func handleRemoteCommand(_ command: LS6RemoteCommand) {
         remoteLabel = "远程在线 · \(remoteCount)/\(LS6RemoteParams.int("maxRounds")) · 点此停止"
         refreshSoon()
         switch command.op {
-        case 1: // 发起一轮 BLE 建链
-            guard !finished, !discovery.busy, !joining, network == nil,
-                  discovery.bluetoothReady, remoteCount < LS6RemoteParams.int("maxRounds"),
-                  command.kind == 1001 || command.kind == 1002,
-                  (-1...5000).contains(command.delay) else { return }
-            let target = remoteVehicle
-                ?? displayedDevices.max(by: { $0.rssi < $1.rssi })
-            guard let target else {
-                remoteLastState = 7
-                discovery.startScan()
-                return
+        case 1: // 发起一轮 BLE 建链（步进模式下先暂停，等 op12 推进）
+            if stepMode && !stepPaused {
+                stepPendingRound = command
+                setStepStage(2, paused: true)
+                discovery.recordNetworkStep("[LS6-Remote 步进] 建链指令已排队，暂停等待推进")
+                remoteAgent?.refreshNow()
+                break
             }
-            remoteVehicle = target
-            remoteCount += 1
-            remoteRound = true
-            remoteLastState = 1
-            remoteRoundStarted = ProcessInfo.processInfo.systemUptime
-            autoJoinAttempted = false
-            discovery.requestKind = command.kind
-            // delay=4999 为旧协议的先订阅兼容顺序；其余先请求并错误 10 继续等待。
-            discovery.requestBeforeSubscription = command.delay != 4999
-            discovery.ls6Wait = command.delay != 4999
-            prepareConnection(target)
-            if !discovery.busy {
-                remoteRound = false
-                remoteLastState = 7
-            }
+            startRemoteRound(command)
         case 3: // 扫描开关
             guard !finished, !discovery.busy, network == nil else { return }
             if command.kind == 0 { discovery.stopScan() } else { discovery.startScan() }
@@ -470,6 +585,23 @@ final class CarLinkSetupViewController: UITableViewController {
             requestControl.selectedSegmentIndex = LS6RemoteParams.int("mode") - 1
             applyLS6Mode()
             discovery.recordNetworkStep("[LS6-Remote] 参数已重置，版本=\(version)")
+        case 12: // 步进推进下一步
+            advanceStep()
+        case 13: // 刷新状态：立即回传完整状态+日志尾部
+            discovery.recordNetworkStep("[LS6-Remote 步进] Agent 刷新状态 stage=\(stepStage) paused=\(stepPaused)")
+            remoteAgent?.refreshNow()
+        case 14: // 重试当前阶段
+            retryStep()
+        case 15: // 跳过当前阶段（能跳的）
+            skipStep()
+        case 16: // 重新扫描刷新候选
+            guard !finished, !discovery.busy, network == nil else { return }
+            setStepStage(1, paused: false)
+            discovery.stopScan()
+            displayedDevices = []
+            discovery.startScan()
+            discovery.recordNetworkStep("[LS6-Remote 步进] 重新扫描刷新候选")
+            remoteAgent?.refreshNow()
         default:
             break // 0=心跳；未知 op 只确认不执行
         }

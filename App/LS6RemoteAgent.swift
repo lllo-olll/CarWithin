@@ -16,6 +16,7 @@ import Network
 /// delay=-1...5000，4999 表示先订阅兼容顺序），2=停止整个远程会话，
 /// 3=开始/停止扫描（kind 0=停 1=开始），4=选择候选车机（index，缺省选信号最强），
 /// 5=切换 BLE 模式（mode 1...6），6=立即回传诊断摘要，7=停止当前轮次但保留会话。
+/// 12=步进推进，13=刷新状态，14=重试当前阶段，15=跳过当前阶段，16=重新扫描。
 /// 未知 op 只确认不执行。
 ///
 /// 安全边界：只回传阶段、计数、耗时与错误码等元数据；绝不回传连接码、
@@ -134,6 +135,8 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
     /// v2：最近事件摘要与日志尾部（调用方脱敏后提供）。
     var eventsProvider: (() -> [String])?
     var logTailProvider: (() -> [String])?
+    /// 步进模式状态（stageName/paused/nextAction 等字符串字段）。
+    var stepInfoProvider: (() -> [String: Any])?
     /// v2 参数已应用回调（新版本号），建链页据此同步模式等 UI 状态。
     var onParamsApplied: ((Int) -> Void)?
     /// 收到新指令时回调；重复 id 不会再次回调（幂等）。
@@ -269,6 +272,12 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
         notify?(reason)
     }
 
+    /// op13 刷新状态：立即捕获并强制回传完整状态（含日志尾部）。
+    func refreshNow() {
+        capture()
+        sendIfDue(force: true)
+    }
+
     // MARK: - 轮询
 
     private func tick() {
@@ -332,7 +341,7 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         // v2 信封：state 保留旧快照字段，params 回传已应用参数与版本，
         // events/logTail 为脱敏摘要。服务端兼容 v1 时忽略附加字段。
-        let envelope: [String: Any] = [
+        var envelope: [String: Any] = [
             "ack": state["ack"] ?? ack,
             "state": state,
             "paramsVersion": LS6RemoteParams.version,
@@ -340,6 +349,7 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
             "events": eventsProvider?() ?? [],
             "logTail": logTailProvider?() ?? [],
         ]
+        if let step = stepInfoProvider?() { envelope["step"] = step }
         r.httpBody = try? JSONSerialization.data(withJSONObject: envelope)
         return r
     }

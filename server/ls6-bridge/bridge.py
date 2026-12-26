@@ -97,6 +97,7 @@ class BridgeState:
 
         self.last_seen_at: float | None = None
         self.last_state: dict = {}
+        self.last_step: dict = {}
         self.client_params_version: int | None = None
         self.client_params: dict = {}
         self.events: deque = deque(maxlen=MAX_EVENTS)
@@ -252,6 +253,9 @@ class BridgeState:
         client_version = body.get("paramsVersion", 0)
         client_params = body.get("params", {})
         events = body.get("events", [])
+        step = body.get("step", {})
+        if not isinstance(step, dict):
+            raise ValueError("step must be an object")
         log_tail = body.get("logTail", [])
         if not _is_int(ack) or ack < 0:
             raise ValueError("ack must be a non-negative integer")
@@ -275,6 +279,7 @@ class BridgeState:
         with self._lock:
             self.last_seen_at = now
             self.last_state = state
+            self.last_step = step
             self.client_params_version = client_version
             self.client_params = client_params
             for event in events:
@@ -321,6 +326,7 @@ class BridgeState:
                 "lastSeenAt": _iso(self.last_seen_at),
                 "lastSeenAgeSeconds": age,
                 "state": self.last_state,
+                "step": self.last_step,
                 "clientParamsVersion": self.client_params_version,
                 "clientParams": self.client_params,
                 "params": dict(self.params),
@@ -353,7 +359,12 @@ class BridgeState:
             self._save_state_locked()
             return {"ok": True, "params": {}, "paramsVersion": self.params_version}
 
+    NAMED_OPS = {"advance": 12, "refresh": 13, "retry": 14,
+                 "skip": 15, "rescan": 16}
+
     def enqueue_action(self, op, args) -> dict:
+        if isinstance(op, str) and op in self.NAMED_OPS:
+            op = self.NAMED_OPS[op]
         if not _is_int(op) or op <= 0:
             raise ValueError("op must be a positive integer (0 is heartbeat)")
         if args is None:

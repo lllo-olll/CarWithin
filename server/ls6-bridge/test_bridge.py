@@ -282,6 +282,18 @@ class TestPersistence(unittest.TestCase):
             reply = restarted.poll_v2({"ack": 0})
             self.assertEqual((reply["id"], reply["op"]), (1, 5))
 
+    def test_step_named_actions_and_step_state(self):
+        state = bridge.BridgeState(password_sha256=TEST_PASSWORD_SHA256)
+        for name, op in [("advance", 12), ("refresh", 13), ("retry", 14),
+                         ("skip", 15), ("rescan", 16)]:
+            self.assertEqual(state.enqueue_action(name, {})["op"], op)
+        state.poll_v2({"ack": 0, "state": {"stepStage": 3},
+                       "step": {"stageName": "wifi", "paused": True,
+                                "nextAction": "advance_join_wifi"}})
+        status = state.status()
+        self.assertEqual(status["step"]["stageName"], "wifi")
+        self.assertTrue(status["step"]["paused"])
+
 
 if __name__ == "__main__":
     unittest.main()
