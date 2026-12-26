@@ -595,7 +595,7 @@ extension CarLinkDiscovery: CBPeripheralDelegate {
                 if ls6Wait {
                     let round = ls6Round
                     let ms = ls6Plan.subscribeMs
-                    record("[LS6 V11] subscribeMs=\(ms), keepWaitingOnError10=\(ls6Plan.keepWaitingOnError10), timeoutSeconds=\(ls6Plan.timeoutSeconds)")
+                    record("[LS6 V12] subscribeMs=\(ms), keepWaitingOnError10=\(ls6Plan.keepWaitingOnError10), timeoutSeconds=\(ls6Plan.timeoutSeconds)")
                     if ms < 0 { record("本轮不订阅，等待有效回复"); return }
                     if ms == 0 { subscribeToReply(peripheral, characteristic: reply); return }
                     DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
@@ -626,7 +626,7 @@ extension CarLinkDiscovery: CBPeripheralDelegate {
         if requestBeforeSubscription, awaitingBootstrap, ls6Plan.keepWaitingOnError10,
            let e = error as NSError?, e.domain == "CBATTErrorDomain", e.code == 10 {
             subscriptionExpiresAt = 0
-            record("[LS6 V11] 订阅错误 10，继续等待有效回复，不重发")
+            record("[LS6 V12] 订阅错误 10，继续等待有效回复，不重发")
             return
         }
         guard error == nil, characteristic.isNotifying else {

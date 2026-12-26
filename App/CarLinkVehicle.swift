@@ -115,7 +115,7 @@ final class CarLinkVehicle {
         ls6PinRequested = false
         ls6Downgraded = false
         emitDiagnostic("[CarLink 配对存储] 使用稳定车机索引=\(vehicle != nil)；未记录标识、密钥或连接码")
-        emitDiagnostic("[LS6 V11 认证诊断] 会话开始：本地信任候选存在=\(ls6TrustCandidatePresent)（存在时协议库可能走快速认证）")
+        emitDiagnostic("[LS6 V12 认证诊断] 会话开始：本地信任候选存在=\(ls6TrustCandidatePresent)（存在时协议库可能走快速认证）")
         guard authPort != 0, let handle = cw_vehicle_open(headUnit, localIP, directory.path, authPort) else {
             onState?(CWL("CarLink 直连启动失败。"))
             onFailure?(CWL("CarLink 直连启动失败。"))
@@ -204,7 +204,7 @@ final class CarLinkVehicle {
         guard let session, pairingID == request else { return }
         pairingID = nil
         ls6PinSubmitted = true
-        emitDiagnostic("[LS6 V11 认证诊断] 用户已提交连接码（内容不记录）")
+        emitDiagnostic("[LS6 V12 认证诊断] 用户已提交连接码（内容不记录）")
         cw_vehicle_reply(session, value)
         #endif
     }
@@ -280,11 +280,13 @@ final class CarLinkVehicle {
                 emitDiagnostic("[CarLink 会话 \(sessionLabel)] \(message)")
                 if message.contains("auth downgrade") {
                     ls6Downgraded = true
-                    emitDiagnostic("[LS6 V11 认证诊断] 快速认证被拒，已自动降级完整认证（询问连接码，带字段2/3）；触发结果码见上方 auth downgrade 行")
+                    emitDiagnostic("[LS6 V12 认证诊断] 快速认证被拒，已自动降级完整认证（询问连接码，带字段2/3）；触发结果码见上方 auth downgrade 行")
                 } else if message.contains("negotiation configured=true") {
-                    emitDiagnostic("[LS6 V11 协商诊断] 已收到配置确认（method25）；格式上报可选，兜底画布推进")
+                    emitDiagnostic("[LS6 V12 协商诊断] 已收到配置确认（method25）；格式上报可选，兜底画布推进")
                 } else if message.contains("negotiation certified=true") {
-                    emitDiagnostic("[LS6 V11 协商诊断] 证书通道已就绪")
+                    emitDiagnostic("[LS6 V12 协商诊断] 证书通道已就绪")
+                } else if message.contains("negotiation fallback_dial start") {
+                    emitDiagnostic("[LS6 V12 协商诊断] 认证后 3 秒无控制通道反向连接，开始主动拨车机同名端口兜底；逐端口结果见 negotiation fallback_dial 行")
                 }
             }
         case "keyframe":
@@ -303,12 +305,12 @@ final class CarLinkVehicle {
             if let code = event["code"] as? Int, keys.indices.contains(code) { onControl?(keys[code]) }
         case "pin", "confirm":
             ls6PinRequested = true
-            emitDiagnostic("[LS6 V11 认证诊断] 协议库请求输入连接码，类型=\(event["type"] as? String ?? "未知")")
+            emitDiagnostic("[LS6 V12 认证诊断] 协议库请求输入连接码，类型=\(event["type"] as? String ?? "未知")")
             let id = UUID()
             pairingID = id
             onPairing?((event["type"] as? String) == "pin" ? .pin : .replace, id)
         case "pin-incorrect":
-            emitDiagnostic("[LS6 V11 认证诊断] 连接码被拒：信任候选存在=\(ls6TrustCandidatePresent)，已请求连接码=\(ls6PinRequested)，已提交连接码=\(ls6PinSubmitted)；结果码/回复版本/长度/时间戳偏差见上方认证回复摘要")
+            emitDiagnostic("[LS6 V12 认证诊断] 连接码被拒：信任候选存在=\(ls6TrustCandidatePresent)，已请求连接码=\(ls6PinRequested)，已提交连接码=\(ls6PinSubmitted)；结果码/回复版本/长度/时间戳偏差见上方认证回复摘要")
             failed = true
             onState?(CWL("CarLink 配对码不正确。"))
             onFailure?(CWL("CarLink 配对码不正确，请重新建链。"))
@@ -319,7 +321,7 @@ final class CarLinkVehicle {
             recordNetwork(context: "协议错误发生时", force: true)
             let message = event["message"] as? String ?? "未知协议错误"
             if protocolPhase == "Authenticating" || openingPairingChannel {
-                emitDiagnostic("[LS6 V11 认证诊断] 认证阶段失败：信任候选存在=\(ls6TrustCandidatePresent)，已请求连接码=\(ls6PinRequested)，已提交连接码=\(ls6PinSubmitted)，已触发降级=\(ls6Downgraded)，错误=\(message)；请求是否带字段2/3 与结果码见上方认证请求/回复摘要")
+                emitDiagnostic("[LS6 V12 认证诊断] 认证阶段失败：信任候选存在=\(ls6TrustCandidatePresent)，已请求连接码=\(ls6PinRequested)，已提交连接码=\(ls6PinSubmitted)，已触发降级=\(ls6Downgraded)，错误=\(message)；请求是否带字段2/3 与结果码见上方认证请求/回复摘要")
             }
             var status = "CarLink 直连失败：\(message)"
             if openingPairingChannel, message.contains("(os error \(ECONNREFUSED))") {
@@ -339,7 +341,7 @@ final class CarLinkVehicle {
                 onState?("正在连接 CarLink 配对端口（\(headUnitAddress):\(authPort)）…")
             case "Negotiating":
                 openingPairingChannel = false
-                emitDiagnostic("[LS6 V11 协商诊断] 认证通过进入协商：已触发降级=\(ls6Downgraded)；不等待格式上报，源端以固定画布启动；若超时看上方是否出现 configured/certified 行区分卡点")
+                emitDiagnostic("[LS6 V12 协商诊断] 认证通过进入协商：已触发降级=\(ls6Downgraded)；等车机回拨控制/证书/媒体/RTSP/触控通道，3 秒无控制回拨则主动拨车机端口兜底，协商超时 30 秒；等待状态见 negotiation wait 行")
                 onAuthenticated?()
                 onState?(CWL("正在协商 CarLink 投屏…"))
             case "Playing":

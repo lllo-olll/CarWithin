@@ -5780,7 +5780,7 @@ extension ReceiverViewController {
             SettingsSection(CWL("智己 LS6 · 蓝牙连接"), footer: CWL("智己 LS6 兼容测试。停车后按提示配对。蓝牙自动交接固定为 1280×640。已加入接收端网络时，也可返回首页启动局域网直连。"), [
                 .action(CWL("蓝牙搜索并连接车机"), icon: ("antenna.radiowaves.left.and.right", .systemBlue)) { [weak self] in self?.openVehicleSetup() }
             ]),
-            SettingsSection("LS6 V11 · 连接模式", footer: "默认模式 3（先请求·热点，V9 实车过 BLE 门的模式），在蓝牙搜索页顶部可改 1–6 并记住选择。强制连接码默认开：不走快速认证，单变量验证认证结果码 3。仍失败时点清除配对信任记录再重试。清除只删本地车机公钥候选，不动证书身份。", [
+            SettingsSection("LS6 V12 · 连接模式", footer: "默认模式 3（先请求·热点，V9 实车过 BLE 门的模式），在蓝牙搜索页顶部可改 1–6 并记住选择。强制连接码默认开：不走快速认证，单变量验证认证结果码 3。仍失败时点清除配对信任记录再重试。清除只删本地车机公钥候选，不动证书身份。", [
                 .control("已有记录也询问连接码", icon: ("number", .systemBlue), ls6PinSwitch),
                 .action("清除配对信任记录", icon: ("trash", .systemRed)) { [weak self] in self?.clearLS6PairingTrust() }
             ]),

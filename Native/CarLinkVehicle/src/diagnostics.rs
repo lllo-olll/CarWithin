@@ -64,6 +64,7 @@ impl ClinkTransport for ObservedTransport {
 
     fn authenticated(&self) -> Result<()> { self.inner.authenticated() }
     fn release(&self, service: u16) { self.inner.release(service) }
+    fn dial(&self, service: u16, timeout: Duration) -> Result<Arc<dyn ClinkStream>> { self.inner.dial(service, timeout) }
 }
 
 struct ObservedStream {
