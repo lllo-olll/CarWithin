@@ -19,7 +19,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        include:
+          - {os: macos-15, lane: a}
+          - {os: macos-15, lane: b}
+          - {os: macos-15, lane: c}
+          - {os: macos-26, lane: a}
+          - {os: macos-26, lane: b}
+          - {os: macos-26, lane: c}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -53,7 +59,7 @@ jobs:
           shasum -a 256 *.ipa > SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: LS6-Remote-unsigned-${{ matrix.os }}
+          name: LS6-Remote-unsigned-${{ matrix.os }}-${{ matrix.lane }}
           retention-days: 7
           path: |
             build/*.ipa
