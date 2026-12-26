@@ -10,7 +10,31 @@ enum AccessoryIdentityStore {
     private static let keyTag = Data("local.tds.carkit.mfi-identity.private-key".utf8)
     private static let maximumIdentityFileSize = 65_536
 
+    private static let pickedAccount = "picked-identity-v1"
+    static func pickedFile(_ url: URL) throws -> Data { try readBounded(url) }
+    static func savePicked(_ parts: [String: Data]) throws -> AccessoryIdentity {
+        let result = try checked(parts)
+        var bytes = try PropertyListEncoder().encode(parts)
+        defer { bytes.resetBytes(in: 0..<bytes.count) }
+        let query = dataQuery(account: pickedAccount)
+        let changes: [CFString: Any] = [kSecValueData: bytes]
+        let status = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = query
+            item[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            item[kSecValueData] = bytes
+            try requireSuccess(SecItemAdd(item as CFDictionary, nil))
+        } else { try requireSuccess(status) }
+        return result
+    }
+    private static func checked(_ parts: [String: Data]) throws -> AccessoryIdentity {
+        guard let chain = parts["p7b"], let leaf = parts["cer"], let key = parts["x963"], chain.range(of: leaf) != nil else { throw StoreError.invalidStoredIdentity }
+        return try AccessoryIdentity(certificateChain: chain, leafCertificate: leaf, privateKeyX963: key)
+    }
     static func load() throws -> AccessoryIdentity {
+        if let bytes = try? readData(account: pickedAccount) {
+            return try checked(PropertyListDecoder().decode([String: Data].self, from: bytes))
+        }
         let chain = try readData(account: chainAccount)
         let leaf = try readData(account: leafAccount)
         let key = try readPrivateKey()
@@ -62,7 +86,7 @@ enum AccessoryIdentityStore {
 
     static func deleteStoredIdentity() {
         SecItemDelete(privateKeyQuery() as CFDictionary)
-        for account in [chainAccount, leafAccount] {
+        for account in [chainAccount, leafAccount, pickedAccount] {
             SecItemDelete(dataQuery(account: account) as CFDictionary)
         }
     }

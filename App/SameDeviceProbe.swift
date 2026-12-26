@@ -116,7 +116,11 @@ final class SameDeviceProbe {
                 guard let self, self.active, self.generation == run, self.milestone == nil,
                       !self.controlVerified, !self.receivedVideo,
                       ReceiverConfiguration.wifiIPv4Address() == configuration.address else { return }
-                do { try self.requestSession(configuration, includeWiFi: includeWiFi) }
+                do {
+                    let retryWiFi = configuration.carLinkVehiclePort != nil && delay == 2.0 && (try? AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)) != nil
+                    try self.requestSession(configuration, includeWiFi: includeWiFi || retryWiFi)
+                    if configuration.carLinkVehiclePort != nil { self.onLog?(retryWiFi ? "[LS6] 已带热点参数重试本机控制连接" : "[LS6] 已沿用当前网络重试") }
+                }
                 catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error.localizedDescription)])) }
             }
         }

@@ -9,6 +9,7 @@ final class ChoiceMenu: UIControl {
     }
     /// Groups reference the original flat indices, preserving callers and saved selections.
     var leadingGroups: [Group] = [] { didSet { refresh() } }
+    var hideInstrumentGroups = false { didSet { refresh() } }
     var groups: [Group] = [] { didSet { refresh() } }
     private var items: [String]
     private let wrapsTitle: Bool
@@ -105,7 +106,7 @@ final class ChoiceMenu: UIControl {
         }
         let grouped = Set((groups + leadingGroups).flatMap(\.indices))
         var children: [UIMenuElement] = items.indices.filter { !grouped.contains($0) }.map(action)
-        children.append(contentsOf: groups.compactMap(groupMenu))
+        if !hideInstrumentGroups { children.append(contentsOf: groups.compactMap(groupMenu)) }
         let leading: [UIMenuElement] = leadingGroups.flatMap { group -> [UIMenuElement] in
             if group.title.isEmpty { return group.indices.filter { items.indices.contains($0) }.map(action) }
             return groupMenu(group).map { [$0] } ?? []

@@ -66,6 +66,10 @@ final class CarLinkVehicle {
     private var sessionLabel = ""
     private var sessionStartedAt: TimeInterval = 0
     private let compatibleVideo = CarLinkH264Video()
+    // LS6 V10 认证诊断：只记布尔状态，不记连接码/密钥内容
+    private var ls6TrustCandidatePresent = false
+    private var ls6PinSubmitted = false
+    private var ls6PinRequested = false
     #endif
 
     init(queue: DispatchQueue) { self.queue = queue }
@@ -104,7 +108,12 @@ final class CarLinkVehicle {
         let directory: URL
         do { directory = try CarLinkPairingStore.directory(root: root, vehicleID: vehicle) }
         catch { onFailure?("无法准备车机配对记录，请导出日志。"); return }
+        ls6TrustCandidatePresent = FileManager.default.fileExists(
+            atPath: directory.appendingPathComponent("peer.bin").path)
+        ls6PinSubmitted = false
+        ls6PinRequested = false
         emitDiagnostic("[CarLink 配对存储] 使用稳定车机索引=\(vehicle != nil)；未记录标识、密钥或连接码")
+        emitDiagnostic("[LS6 V10 认证诊断] 会话开始：本地信任候选存在=\(ls6TrustCandidatePresent)（存在时协议库可能走快速认证）")
         guard authPort != 0, let handle = cw_vehicle_open(headUnit, localIP, directory.path, authPort) else {
             onState?(CWL("CarLink 直连启动失败。"))
             onFailure?(CWL("CarLink 直连启动失败。"))
@@ -192,6 +201,8 @@ final class CarLinkVehicle {
         #if CARLINK_VEHICLE
         guard let session, pairingID == request else { return }
         pairingID = nil
+        ls6PinSubmitted = true
+        emitDiagnostic("[LS6 V10 认证诊断] 用户已提交连接码（内容不记录）")
         cw_vehicle_reply(session, value)
         #endif
     }
@@ -281,10 +292,13 @@ final class CarLinkVehicle {
                                            .knobNext, .playPause, .next, .previous, .siri]
             if let code = event["code"] as? Int, keys.indices.contains(code) { onControl?(keys[code]) }
         case "pin", "confirm":
+            ls6PinRequested = true
+            emitDiagnostic("[LS6 V10 认证诊断] 协议库请求输入连接码，类型=\(event["type"] as? String ?? "未知")")
             let id = UUID()
             pairingID = id
             onPairing?((event["type"] as? String) == "pin" ? .pin : .replace, id)
         case "pin-incorrect":
+            emitDiagnostic("[LS6 V10 认证诊断] 连接码被拒：信任候选存在=\(ls6TrustCandidatePresent)，已请求连接码=\(ls6PinRequested)，已提交连接码=\(ls6PinSubmitted)；结果码/回复版本/长度/时间戳偏差见上方认证回复摘要")
             failed = true
             onState?(CWL("CarLink 配对码不正确。"))
             onFailure?(CWL("CarLink 配对码不正确，请重新建链。"))
@@ -294,6 +308,9 @@ final class CarLinkVehicle {
             failed = true
             recordNetwork(context: "协议错误发生时", force: true)
             let message = event["message"] as? String ?? "未知协议错误"
+            if protocolPhase == "Authenticating" || openingPairingChannel {
+                emitDiagnostic("[LS6 V10 认证诊断] 认证阶段失败：信任候选存在=\(ls6TrustCandidatePresent)，已请求连接码=\(ls6PinRequested)，已提交连接码=\(ls6PinSubmitted)，错误=\(message)；结果码/回复版本/长度/时间戳偏差见上方认证回复摘要")
+            }
             var status = "CarLink 直连失败：\(message)"
             if openingPairingChannel, message.contains("(os error \(ECONNREFUSED))") {
                     status = "CarLink 配对端口被拒绝（\(headUnitAddress):\(authPort)，错误 61）。请确认已完成蓝牙建链并加入车机协商出的网络。"

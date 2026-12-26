@@ -51,7 +51,11 @@ struct NinebotVehicleKeyStore {
         guard status == errSecSuccess else { throw Failure.system(status) }
         guard let data = result as? Data,
               let record = try? JSONDecoder().decode(Record.self, from: data),
-              [record.confirmedKey, record.pendingKey].allSatisfy({ $0 == nil || $0!.count == 32 || $0!.count == 16 })
+              [record.confirmedKey, record.pendingKey].allSatisfy({ (key: Data?) -> Bool in
+                  guard let key = key else { return true }
+                  let size: Int = key.count
+                  return size == 32 || size == 16
+              })
         else { throw Failure.invalidRecord }
         return record
     }

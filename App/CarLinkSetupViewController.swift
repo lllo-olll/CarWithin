@@ -48,7 +48,17 @@ final class CarLinkSetupViewController: UITableViewController {
     private var autoConnectAttempted = false         // 只自动选择上次选过的同一 BLE 标识，不重试其他设备。
     private var expiryTimer: Timer?
     private var pendingPIN: CarLinkPendingPIN? // 开始 BLE 前取得；取消／换设备清除，成功取址后转交主界面。
-    private let requestControl = UISegmentedControl(items: ["热点请求", "直连试验"]) // 仅改变下一轮 BLE 请求，不重发当前请求。
+    private let requestControl = UISegmentedControl(items: ["1", "2", "3", "4", "5", "6"])
+    private let modeLabels = ["先订阅 · 热点", "先订阅 · 直连", "先请求 · 热点（原版）", "先请求 · 直连", "配置实验 · 热点", "配置实验 · 直连"]
+    private func applyLS6Mode() {
+        let index = max(0, min(5, requestControl.selectedSegmentIndex))
+        discovery.requestKind = index % 2 == 0 ? 1002 : 1001
+        discovery.requestBeforeSubscription = index >= 2
+        discovery.ls6Wait = index >= 4
+        UserDefaults.standard.set(index, forKey: "ls6ModeIndex")
+        discovery.recordNetworkStep("[LS6 V10] 模式" + String(index + 1) + " · " + modeLabels[index])
+    }
+     // 仅改变下一轮 BLE 请求，不重发当前请求。
 
     /// 日志沿用主界面的设置与文件导出入口；从管理器创建起就记录，避免遗漏首个蓝牙回调。
     init(onLog: @escaping (String) -> Void) {
@@ -68,10 +78,12 @@ final class CarLinkSetupViewController: UITableViewController {
         }
         let capability = provisioningAllowsAutoJoin.map { $0 ? "描述文件允许" : "描述文件未授予，使用手动入网" } ?? "未能确定，由系统 API 返回结果判断"
         discovery.recordNetworkStep("自动 Wi-Fi 配置权限：\(capability)；不记录描述文件其他内容")
-        requestControl.selectedSegmentIndex = 0
+        // LS6 V10：未选过时默认模式 3（先请求·热点），V9 实车唯一过 BLE 门的模式
+        requestControl.selectedSegmentIndex = UserDefaults.standard.object(forKey: "ls6ModeIndex") == nil
+            ? 2 : min(5, max(0, UserDefaults.standard.integer(forKey: "ls6ModeIndex")))
         requestControl.addTarget(self, action: #selector(requestChanged), for: .valueChanged)
-        discovery.requestBeforeSubscription = true
-        discovery.recordNetworkStep("A07 固定使用先请求顺序；本页保留热点请求与直连试验供单独测试")
+        applyLS6Mode()
+        discovery.recordNetworkStep("LS6 V10，实际蓝牙顺序见本轮 GATT 日志")
         // @Published 在赋值前通知；下一轮主队列读取，避免表格显示旧状态。
         discovery.$status.sink { [weak self] _ in self?.refreshSoon() }.store(in: &observations)
         // RSSI 重复广播不改变可选设备，避免 reloadData 取消正在进行的行点击。
@@ -184,14 +196,20 @@ final class CarLinkSetupViewController: UITableViewController {
         pendingPIN = nil
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
             .appendingPathComponent("CarLinkDirect", isDirectory: true)
-        if let root, CarLinkPairingStore.hasStoredPeer(root: root, vehicleID: device.id) {
+        // LS6 V10：默认强制询问连接码，不走快速认证；开关关掉才恢复 V9 行为。
+        // 这样单变量验证"结果码 3 是否由旧信任候选导致"。
+        let ls6AskPin = UserDefaults.standard.object(forKey: "ls6AskPin") == nil
+            || UserDefaults.standard.bool(forKey: "ls6AskPin")
+        let ls6HasTrust = root.map { CarLinkPairingStore.hasStoredPeer(root: $0, vehicleID: device.id) } ?? false
+        discovery.recordNetworkStep("[LS6 V10 认证诊断] 本地信任记录存在=\(ls6HasTrust)，强制询问连接码=\(ls6AskPin)")
+        if !ls6AskPin, ls6HasTrust {
             discovery.recordNetworkStep("已有本地车机信任候选，先尝试协议快速认证；若对端要求连接码仍弹窗输入")
             discovery.requestNetwork(device)
             return
         }
         discovery.stopScan()
         let alert = UIAlertController(title: "准备 CarLink 连接码",
-            message: "输入车机 CarLink 页面当前显示的六位数字，再开始连接。连接码仅用于本轮，不会保存。", preferredStyle: .alert)
+            message: "车机已有六位码时可提前输入。车机还没显示码，请点「稍后输入」。此窗口不会让车机生成新码。", preferredStyle: .alert)
         let connect = UIAlertAction(title: "开始连接", style: .default) { [weak self, weak alert] _ in
             guard let self, !self.finished, !self.discovery.busy,
                   let value = alert?.textFields?.first?.text,
@@ -251,7 +269,7 @@ final class CarLinkSetupViewController: UITableViewController {
         guard !discovery.busy, !joining else { return }
         pendingPIN?.clear()
         pendingPIN = nil
-        discovery.requestKind = requestControl.selectedSegmentIndex == 0 ? 1002 : 1001
+        applyLS6Mode()
         stopHandoffObservation()
         discovery.recordNetworkStep("用户选择网络请求 type=\(discovery.requestKind)；未重发当前请求")
         network = nil
@@ -322,7 +340,12 @@ final class CarLinkSetupViewController: UITableViewController {
         cell.detailTextLabel?.numberOfLines = 0
         if indexPath.section == 0 {
             switch indexPath.row {
-            case 0: cell.textLabel?.text = "网络请求"; cell.accessoryView = requestControl
+            case 0:
+                cell.textLabel?.text = "模式 " + String(requestControl.selectedSegmentIndex + 1)
+                cell.detailTextLabel?.text = modeLabels[max(0, requestControl.selectedSegmentIndex)]
+                cell.detailTextLabel?.numberOfLines = 0
+                requestControl.sizeToFit()
+                cell.accessoryView = requestControl
             case 1: cell.textLabel?.text = discovery.scanning ? "停止扫描" : "扫描车机"; cell.textLabel?.textColor = .systemBlue
             case 2: cell.textLabel?.text = discovery.status
             default: break

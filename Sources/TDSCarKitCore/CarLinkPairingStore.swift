@@ -9,6 +9,31 @@ public enum CarLinkPairingStore {
         return bytes.count == 64
     }
 
+    /// LS6 V10：清除全部本地车机信任候选（peer 公钥记录），强制下次走连接码配对。
+    /// 只删 peer 记录，不动本机 identity；返回删除的记录数。删除后 directory() 的
+    /// 历史迁移也不会再补回，因为旧的 peer-*.bin 一并清除。
+    @discardableResult
+    public static func clearStoredPeers(root: URL) -> Int {
+        let files = FileManager.default
+        var removed = 0
+        func remove(_ url: URL) {
+            if files.fileExists(atPath: url.path), (try? files.removeItem(at: url)) != nil { removed += 1 }
+        }
+        // 旧版按 IP 存储的历史候选
+        if let entries = try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+            for entry in entries where entry.lastPathComponent.hasPrefix("peer-") && entry.pathExtension == "bin" {
+                remove(entry)
+            }
+        }
+        remove(root.appendingPathComponent("peer.bin"))
+        // 按车机标识隔离的记录
+        let vehicles = root.appendingPathComponent("vehicles", isDirectory: true)
+        if let dirs = try? files.contentsOfDirectory(at: vehicles, includingPropertiesForKeys: nil) {
+            for dir in dirs { remove(dir.appendingPathComponent("peer.bin")) }
+        }
+        return removed
+    }
+
     /// 没有车机标识时保留旧的按 IP 存储方式；有标识时返回独立目录，不保存连接码。
     public static func directory(root: URL, vehicleID: UUID?) throws -> URL {
         let files = FileManager.default

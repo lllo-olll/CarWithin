@@ -372,6 +372,85 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let heading = UILabel()
     private let explanation = UILabel()
     private let statusLabel = UILabel()
+    private let folderNote = UILabel()
+    private lazy var ls6PinSwitch: UISwitch = {
+        let toggle = UISwitch()
+        // LS6 V10：默认开（强制询问连接码），用户关过才保持关
+        toggle.isOn = UserDefaults.standard.object(forKey: "ls6AskPin") == nil
+            || UserDefaults.standard.bool(forKey: "ls6AskPin")
+        toggle.addAction(UIAction { [weak toggle] _ in
+            guard let toggle = toggle else { return }
+            UserDefaults.standard.set(toggle.isOn, forKey: "ls6AskPin")
+        }, for: .valueChanged)
+        return toggle
+    }()
+    /// LS6 V10：清除本地车机信任候选，强制下次连接走连接码配对。
+    private func clearLS6PairingTrust() {
+        guard !running else { statusLabel.text = "请停止连接后再清除配对信任记录"; return }
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            statusLabel.text = "无法打开配对存储"; return
+        }
+        let root = support.appendingPathComponent("CarLinkDirect", isDirectory: true)
+        let removed = CarLinkPairingStore.clearStoredPeers(root: root)
+        statusLabel.text = removed > 0 ? "已清除 \(removed) 条配对信任记录，下次连接将询问连接码"
+                                       : "没有可清除的配对信任记录"
+    }
+    private let instrumentVisibility = UISwitch()
+    @objc private func updateInstrumentVisibility() {
+        let show = instrumentVisibility.isOn
+        UserDefaults.standard.set(show, forKey: "ls6ShowInstruments")
+        headUnitOutput.hideInstrumentGroups = !show
+        if !show && (4..<HeadUnitOutput.menuOrder.count).contains(headUnitOutput.selectedSegmentIndex) {
+            headUnitOutput.selectedSegmentIndex = HeadUnitOutput.carLinkDirect.menuIndex
+            headUnitOutput.sendActions(for: .valueChanged)
+        }
+        reloadVisibleSettings()
+    }
+    private func instrumentOptionsPage() -> SettingsPageController {
+        page("两轮车与仪表") { [unowned self] in
+            instrumentVisibility.isEnabled = !running && !waitingForNetwork
+            return [SettingsSection("扩展功能", footer: "打开后在当前输出中显示两轮车品牌。关闭时保留各车型配置。", [
+                .control("显示两轮车输出", icon: ("scooter", .systemBlue), instrumentVisibility),
+                .page(CWL("车把按键（实验）"), icon: ("gamecontroller", .systemBlue)) { [unowned self] in self.handlebarPage() },
+                .page(CWL("电池与 BMS"), icon: ("battery.100", .systemGreen)) { [unowned self] in self.antBMS.settingsPage() }
+            ])]
+        }
+    }
+    @objc private func scanLocalFolder() {
+        guard !running else { folderNote.text = "请停止连接后重新检查目录"; return }
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        var dir = docs.appendingPathComponent("IdentityImport", isDirectory: true)
+        var step = "创建目录"
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            var flags = URLResourceValues()
+            flags.isExcludedFromBackup = true
+            try dir.setResourceValues(flags)
+            let note = dir.appendingPathComponent("使用说明.txt")
+            if !fm.fileExists(atPath: note.path) {
+                try? "将获授权的 certificate.p7b、leaf.cer、private.x963 三个文件直接复制到这里，不要再套文件夹。停止连接并切回 App 自动读取。保存成功后请从这里移走三份副本，保管好原件。".write(to: note, atomically: true, encoding: .utf8)
+            }
+            let names = ["certificate.p7b", "leaf.cer", "private.x963"]
+            let missing = names.filter { !fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+            if !missing.isEmpty {
+                folderNote.text = missing.count == 3 && identity != nil ? "已有可用身份" : "缺少 " + missing.joined(separator: "、")
+                return
+            }
+            var parts = [String:Data]()
+            for name in names {
+                step = "读取 " + name
+                let url = dir.appendingPathComponent(name)
+                guard try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw CocoaError(.fileReadUnknown) }
+                parts[url.pathExtension] = try AccessoryIdentityStore.pickedFile(url)
+            }
+            step = "证书与私钥自检或钥匙串保存"
+            identity = try AccessoryIdentityStore.savePicked(parts)
+            startButton.isEnabled = true
+            statusLabel.text = "可以开始连接"
+            folderNote.text = "已保存到钥匙串，请移走目录内的三份副本。"
+        } catch { folderNote.text = step + "失败，请检查文件和签名权限。" }
+    }
     private let startupHint = UILabel()
     private var startupHintTask: DispatchWorkItem?
     private var startupHintGeneration = UUID()
@@ -865,7 +944,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "CarWithin"
+        title = "智己 LS6 车联"
         navigationItem.largeTitleDisplayMode = .never
         view.backgroundColor = .systemGroupedBackground
         navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "gearshape.fill"), style: .plain, target: self, action: #selector(toggleSettings))
@@ -924,7 +1003,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startupHint.numberOfLines = 0
         startupHint.adjustsFontForContentSizeCategory = true
         startupHint.isHidden = true
-        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, startupHint, connectionHelp, receiverPicker, networkSummary])
+        let guide = UILabel()
+        guide.numberOfLines = 0
+        guide.font = .preferredFont(forTextStyle: .footnote)
+        guide.text = "文件 → 我的 iPhone → 智己 LS6 车联 → IdentityImport。复制 certificate.p7b、leaf.cer、private.x963 到此目录，切回后自动检查。"
+        folderNote.numberOfLines = 0
+        let scan = UIButton(type: .system)
+        scan.setTitle("重新检查固定目录", for: .normal)
+        scan.addTarget(self, action: #selector(scanLocalFolder), for: .touchUpInside)
+        let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, guide, folderNote, scan, startupHint, connectionHelp, receiverPicker, networkSummary])
         heroStack.axis = .vertical; heroStack.spacing = 14
         heroStack.isLayoutMarginsRelativeArrangement = true
         heroStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 22, leading: 20, bottom: 22, trailing: 20)
@@ -1444,6 +1531,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         wifiPathMonitor.start(queue: DispatchQueue(label: "CarWithin.wifiPath"))
         loadIdentity()
+        scanLocalFolder()
+        NotificationCenter.default.addObserver(self, selector: #selector(scanLocalFolder), name: UIApplication.didBecomeActiveNotification, object: nil)
         loadWiFiPassword()
         modeChanged()
         #if targetEnvironment(macCatalyst)
@@ -3579,6 +3668,12 @@ extension ReceiverViewController {
            let index = vehiclePresets.firstIndex(where: { $0.id == id }) {
             headUnitOutput.selectedSegmentIndex = HeadUnitOutput.menuOrder.count + index
         }
+        instrumentVisibility.isOn = defaults.bool(forKey: "ls6ShowInstruments")
+        instrumentVisibility.addTarget(self, action: #selector(updateInstrumentVisibility), for: .valueChanged)
+        headUnitOutput.hideInstrumentGroups = !instrumentVisibility.isOn
+        if !instrumentVisibility.isOn && (4..<HeadUnitOutput.menuOrder.count).contains(headUnitOutput.selectedSegmentIndex) {
+            headUnitOutput.selectedSegmentIndex = HeadUnitOutput.carLinkDirect.menuIndex
+        }
         headUnitOutput.addTarget(self, action: #selector(headUnitOutputChanged), for: .valueChanged)
         for (field, key) in [(zeehoAddressField, "zeehoAddress"), (zeehoSEPlusAddressField, "zeehoSEPlusAddress"), (qjZeehoAddressField, "qjZeehoAddress")] {
             field.text = defaults.string(forKey: key) ?? "192.168.0.1"
@@ -4015,7 +4110,7 @@ extension ReceiverViewController {
     }
 
     private func scanInstrument(attempt: Int) {
-        guard !didShowInstrumentSuggestion, !running, !waitingForNetwork, instrumentScan == nil, instrumentPrompt == nil,
+        guard instrumentVisibility.isOn, !didShowInstrumentSuggestion, !running, !waitingForNetwork, instrumentScan == nil, instrumentPrompt == nil,
               modeControl.selectedSegmentIndex == 1, UIApplication.shared.applicationState == .active else { return }
         // Allow DHCP and any auto-start already in progress to finish. Never poll indefinitely.
         guard !instrumentAutoStartProbing, let local = ReceiverConfiguration.wifiIPv4Address(),
@@ -4330,7 +4425,7 @@ extension ReceiverViewController {
             }
             connection.append(.page(CWL("Wi-Fi 预设"), icon: ("list.bullet", .systemBlue), detail: { WiFiPresetStore.selected()?.ssid ?? CWL("未选择") }) { [unowned self] in self.presetsPage() })
             connection.append(.control(CWL("当前输出"), icon: ("point.3.connected.trianglepath.dotted", .systemIndigo), headUnitOutput))
-            if supportsNinebotVehicle {
+            if instrumentVisibility.isOn && supportsNinebotVehicle {
                 connection.append(.page(CWL("车辆配对"), icon: ("scooter", .systemBlue), detail: { [unowned self] in
                     self.ninebotVehicle?.garage.selected?.name ?? CWL("未选车辆")
                 }) { [unowned self] in self.ninebotVehiclePage() })
@@ -4341,7 +4436,7 @@ extension ReceiverViewController {
                 connection.append(.page(CWL("HTTPS 设置"), icon: ("lock.shield", .systemBlue)) { [unowned self] in self.httpsSettingsPage() })
             }
             return [
-                SettingsSection(CWL("连接与输出"), footer: CWL("打开 App 或切换 Wi-Fi 时自动识别仪表。发现匹配的预设后，确认才会切换。"), connection),
+                SettingsSection(CWL("连接与输出"), footer: CWL("智己 LS6 测试版。选 CarLink 后进入输出设置，按连接方式配置画面。"), connection),
                 SettingsSection("CarPlay", footer: CWL("停止投屏后可切换。纯地图只影响外接画面，请在手机上操作。等待副屏或副屏断开时显示主屏。"), [
                     .page(CWL("画面"), icon: ("rectangle.on.rectangle", .systemGreen), detail: { [unowned self] in
                         if self.outputMode.isZXMoto { return "800×400 · H.264 · 30 FPS" }
@@ -4359,10 +4454,7 @@ extension ReceiverViewController {
                     }) { [unowned self] in self.soundPage() },
                     .control(CWL("驾驶位"), icon: ("steeringwheel", .systemTeal), driveControl),
                     .page(CWL("车辆名称与按钮"), icon: ("car.fill", .systemTeal)) { [unowned self] in self.vehiclePage() },
-                    .page(CWL("车把按键（实验）"), icon: ("gamecontroller", .systemBlue)) { [unowned self] in self.handlebarPage() }
-                ]),
-                SettingsSection(CWL("电池"), [
-                    .page(CWL("电池与 BMS"), icon: ("battery.100", .systemGreen)) { [unowned self] in self.antBMS.settingsPage() }
+                    .page("两轮车与仪表", icon: ("scooter", .systemGray)) { [unowned self] in self.instrumentOptionsPage() }
                 ]),
                 SettingsSection(CWL("后台与画中画"), footer: CWL("锁屏前，请在 iPhone「设置 › 通用 › CarPlay › CarWithin」中打开「锁定时允许 CarPlay」。后台运行会增加耗电。画中画仅显示实时画面。离开 App 时自动开启需打开 iPhone「设置 › 通用 › 画中画」中的自动选项。"), [
                     .control(CWL("锁屏与后台继续运行"), icon: ("lock.fill", .systemPurple), keepAliveSwitch),
@@ -5685,10 +5777,15 @@ extension ReceiverViewController {
 
     private func carLinkDirectSections() -> [SettingsSection] {
         [
-            SettingsSection(CWL("原厂车机（实验）"), footer: CWL("适用于启源 A07 类车机。停车后按提示完成蓝牙配对和 Wi-Fi 连接，使用 1280×640 画面。"), [
+            SettingsSection(CWL("智己 LS6 · 蓝牙连接"), footer: CWL("智己 LS6 兼容测试。停车后按提示配对。蓝牙自动交接固定为 1280×640。已加入接收端网络时，也可返回首页启动局域网直连。"), [
                 .action(CWL("蓝牙搜索并连接车机"), icon: ("antenna.radiowaves.left.and.right", .systemBlue)) { [weak self] in self?.openVehicleSetup() }
             ]),
-            SettingsSection(CWL("局域网直连"), footer: CWL("使用车机热点时可以留空。共用路由器时请填写车机 IP。自动取得的网关地址仅用于尝试连接。"), [
+            SettingsSection("LS6 V10 · 连接模式", footer: "默认模式 3（先请求·热点，V9 实车过 BLE 门的模式），在蓝牙搜索页顶部可改 1–6 并记住选择。强制连接码默认开：不走快速认证，单变量验证认证结果码 3。仍失败时点清除配对信任记录再重试。清除只删本地车机公钥候选，不动证书身份。", [
+                .control("已有记录也询问连接码", icon: ("number", .systemBlue), ls6PinSwitch),
+                .action("清除配对信任记录", icon: ("trash", .systemRed)) { [weak self] in self?.clearLS6PairingTrust() }
+            ]),
+            SettingsSection("局域网直连", footer: "使用车机热点可留空。共用路由器时填写接收端 IP。建议先用固定尺寸 1280×720、30 FPS，停止投屏后再改。", [
+                .page("直连画面与分辨率", icon: ("rectangle.on.rectangle", .systemGreen)) { [unowned self] in self.displayPage() },
                 .field(CWL("车机 IP 地址"), carLinkHeadUnitAddressField, placeholder: CWL("留空使用 Wi-Fi 网关")),
                 .info(manualCarLinkAddress.isEmpty ? CWL("Wi-Fi 网关（自动）") : CWL("连接地址"),
                        carLinkAddress.isEmpty ? CWL("未取得 IPv4 地址") : carLinkAddress)

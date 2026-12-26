@@ -41,6 +41,33 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
     var requestKind = 1002
     /// A07 使用先请求；false 仅保留给内部订阅兼容性排查，不作为本车型的标准要求。
     var requestBeforeSubscription = true
+    var ls6Wait = false
+              private var ls6Round = UUID()
+    private struct LS6Plan: Codable {
+        var subscribeMs = -1
+        var keepWaitingOnError10 = true
+        var timeoutSeconds = 30
+    }
+    private var ls6Plan = LS6Plan()
+    private func loadLS6Plan() {
+        ls6Plan = LS6Plan()
+        do {
+            let dir = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            let url = dir.appendingPathComponent("LS6.json")
+            if !FileManager.default.fileExists(atPath: url.path) {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                try encoder.encode(ls6Plan).write(to: url, options: .withoutOverwriting)
+            }
+            let data = try Data(contentsOf: url)
+            let plan = try JSONDecoder().decode(LS6Plan.self, from: data)
+            guard (-1...5000).contains(plan.subscribeMs), (10...60).contains(plan.timeoutSeconds) else {
+                record("LS6.json 参数越界，使用默认值")
+                return
+            }
+            ls6Plan = plan
+        } catch { record("LS6.json 读写失败，使用默认值") }
+    }
     private var bleConnectedAt: TimeInterval = 0
     /// 当前收到的临时网络参数；新操作、用户清除和本地保留期限届满时清除，不落盘。
     @Published private(set) var networkBootstrap: CarLinkNetworkBootstrap?
@@ -230,6 +257,8 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
         replyFragments = 0
         replyBytes = 0
         awaitingBootstrap = false
+        ls6Round = UUID()
+        loadLS6Plan()
         delivery = CarLinkBootstrapGate(allowsReplyEvidence: requestBeforeSubscription)
         holdingNetwork = false
         requestCharacteristic = nil
@@ -242,7 +271,7 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
         foundHeadUnit = false
         inspectionFailed = false
         pendingServices.removeAll()
-        let timeout = operation == .inspect ? Self.inspectionSeconds : Self.bootstrapSeconds
+        let timeout = operation == .inspect ? Self.inspectionSeconds : (ls6Wait ? Double(ls6Plan.timeoutSeconds) : Self.bootstrapSeconds)
         operationExpiresAt = ProcessInfo.processInfo.systemUptime + timeout
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.checkTimeouts() }
         watchdog = timer
@@ -250,7 +279,7 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
         phase = "建立 BLE 连接"
         status = "已点击设备，正在建立 BLE 连接（本轮最长 \(Int(timeout)) 秒）"
         record("向系统发起 BLE 连接；外设状态=\(peripheral.state.rawValue)")
-        record("GATT 顺序：\(requestBeforeSubscription ? "先写请求再订阅（A07 默认）" : "先订阅再写请求（内部排查）")")
+        record("GATT 顺序：\(requestBeforeSubscription ? "先写请求再订阅（LS6 测试）" : "先订阅再写请求（LS6 V10）")")
         record("开始连接时 Wi-Fi IPv4=\(ReceiverConfiguration.wifiIPv4Address() ?? "无")；请求类型=\(requestKind)")
         bleConnectedAt = 0
         record("本轮网络模式=\(requestKind == 1002 ? "热点请求" : "直连试验")；请求类型=\(requestKind)")
@@ -563,7 +592,20 @@ extension CarLinkDiscovery: CBPeripheralDelegate {
                 // 试验模式只改变两个公开 GATT 操作的排队顺序，不跳过订阅成功或写响应校验。
                 if requestBeforeSubscription { writeNetworkRequest(peripheral) }
                 guard !disconnecting else { return }
-                subscribeToReply(peripheral, characteristic: reply)
+                if ls6Wait {
+                    let round = ls6Round
+                    let ms = ls6Plan.subscribeMs
+                    record("[LS6 V10] subscribeMs=\(ms), keepWaitingOnError10=\(ls6Plan.keepWaitingOnError10), timeoutSeconds=\(ls6Plan.timeoutSeconds)")
+                    if ms < 0 { record("本轮不订阅，等待有效回复"); return }
+                    if ms == 0 { subscribeToReply(peripheral, characteristic: reply); return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
+                        guard let self = self, self.ls6Round == round, !self.disconnecting,
+                              self.operation == .bootstrap, self.selected?.identifier == peripheral.identifier,
+                              self.replyCharacteristic === reply, self.awaitingBootstrap,
+                              !self.holdingNetwork, !self.delivery.hasCompleteReply else { return }
+                        self.subscribeToReply(peripheral, characteristic: reply)
+                    }
+                } else { subscribeToReply(peripheral, characteristic: reply) }
             }
         } else {
             finish("未发现完整的预期特征，需要核对车机版本")
@@ -581,8 +623,14 @@ extension CarLinkDiscovery: CBPeripheralDelegate {
         }
         if error != nil { recordError(error, context: "回复通知订阅失败") }
         record("收到订阅回调；isNotifying=\(characteristic.isNotifying)")
+        if requestBeforeSubscription, awaitingBootstrap, ls6Plan.keepWaitingOnError10,
+           let e = error as NSError?, e.domain == "CBATTErrorDomain", e.code == 10 {
+            subscriptionExpiresAt = 0
+            record("[LS6 V10] 订阅错误 10，继续等待有效回复，不重发")
+            return
+        }
         guard error == nil, characteristic.isNotifying else {
-            finish("车机回复订阅失败，停止本次网络引导")
+            finish("蓝牙回复订阅失败，尚未取得车机网络参数。请切换编号模式后重试。")
             return
         }
         subscriptionExpiresAt = 0
