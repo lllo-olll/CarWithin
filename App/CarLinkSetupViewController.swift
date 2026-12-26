@@ -91,6 +91,8 @@ final class CarLinkSetupViewController: UITableViewController {
         requestControl.selectedSegmentIndex = UserDefaults.standard.object(forKey: "ls6ModeIndex") == nil
             ? 2 : min(5, max(0, UserDefaults.standard.integer(forKey: "ls6ModeIndex")))
         requestControl.addTarget(self, action: #selector(requestChanged), for: .valueChanged)
+        LS6RemoteParams.sideEffects()
+        requestControl.selectedSegmentIndex = LS6RemoteParams.int("mode") - 1
         applyLS6Mode()
         discovery.recordNetworkStep("LS6 V13，实际蓝牙顺序见本轮 GATT 日志")
         // @Published 在赋值前通知；下一轮主队列读取，避免表格显示旧状态。
@@ -252,12 +254,17 @@ final class CarLinkSetupViewController: UITableViewController {
     private func configureRemote() {
         if remoteAgent != nil { stopRemote(); return }
         guard !finished, !discovery.busy, !joining, network == nil else { return }
+        // 万能基座：固定密码首次输入存钥匙串，之后点"远程"一键连接。
+        if let saved = LS6RemoteKeychain.load(), !saved.isEmpty {
+            authorizeRemote(key: saved, device: nil)
+            return
+        }
         let sheet = UIAlertController(
-            title: "授权远程测试",
-            message: "停车后粘贴电脑生成的临时码。授权后 Agent 可远程扫描、选车、建链（最多 6 轮）、切模式与停止，最长 20 分钟。只回传阶段、时间、字节数和错误码。点远程行、点横幅或切后台即停止。",
+            title: "远程基座 · 输入固定密码",
+            message: "输入固定密码（首次输入后存钥匙串，之后点远程一键连接）。Agent 可远程扫描、选车、建链、切模式、下发参数、拉日志与停止。只回传脱敏元数据。点远程行、点横幅或切后台即停止。",
             preferredStyle: .alert)
         sheet.addTextField { field in
-            field.placeholder = "临时配对码"
+            field.placeholder = "固定密码"
             field.isSecureTextEntry = true
             field.autocorrectionType = .no
             field.autocapitalizationType = .none
@@ -266,14 +273,14 @@ final class CarLinkSetupViewController: UITableViewController {
             guard let self, !self.finished, self.remoteAgent == nil,
                   let key = sheet?.textFields?.first?.text?
                     .trimmingCharacters(in: .whitespacesAndNewlines),
-                  key.utf8.count == 32,
-                  key.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") })
+                  key.utf8.count >= 8
             else {
-                self?.remoteLabel = "配对码须为 32 位，请重新粘贴"
+                self?.remoteLabel = "密码至少 8 位，请重新输入"
                 self?.refreshSoon()
                 return
             }
             sheet?.textFields?.first?.text = nil
+            LS6RemoteKeychain.save(key)
             self.autoConnectAttempted = true
             self.pendingPIN?.clear()
             self.pendingPIN = nil
@@ -284,25 +291,7 @@ final class CarLinkSetupViewController: UITableViewController {
             self.remoteLabel = "正在连接 · 点此停止"
             let agent = LS6RemoteAgent(key: key)
             self.remoteAgent = agent
-            agent.snapshotProvider = { [weak self] in self?.remoteSnapshot() ?? LS6RemoteAgent.idleSnapshot() }
-            agent.onCommand = { [weak self, weak agent] command in
-                guard let self, let agent, self.remoteAgent === agent else { return }
-                self.handleRemoteCommand(command)
-            }
-            agent.onTerminated = { [weak self, weak agent] reason in
-                guard let self, let agent, self.remoteAgent === agent else { return }
-                self.remoteAgent = nil
-                self.remoteVehicle = nil
-                self.remoteRound = false
-                self.remoteLabel = reason
-                self.refreshSoon()
-            }
-            agent.onLocalStop = { [weak self] in self?.stopRemote("已本地停止远程测试") }
-            agent.onLinkText = { [weak self] text in
-                guard let self, self.remoteAgent != nil else { return }
-                self.remoteLabel = text + " · \(self.remoteCount)/6 · 点此停止"
-                self.refreshSoon()
-            }
+            self.wireRemoteAgent(agent)
             self.discovery.recordNetworkStep("[LS6 V13-Remote] 远程 Agent 已授权；只回传元数据，配对码不落盘不进日志")
             agent.start(in: self.view.window)
             self.refreshSoon()
@@ -319,6 +308,72 @@ final class CarLinkSetupViewController: UITableViewController {
         present(sheet, animated: true)
     }
 
+    /// 有钥匙串密码时一键连接：直接走与弹窗授权相同的接入路径。
+    private func authorizeRemote(key: String, device: CarLinkCandidate?) {
+        guard !finished, remoteAgent == nil else { return }
+        autoConnectAttempted = true
+        pendingPIN?.clear()
+        pendingPIN = nil
+        remoteVehicle = device
+        remoteCount = 0
+        remoteRound = false
+        remoteLastState = 0
+        remoteLabel = "正在连接 · 点此停止"
+        let agent = LS6RemoteAgent(key: key)
+        remoteAgent = agent
+        wireRemoteAgent(agent)
+        discovery.recordNetworkStep("[LS6-Remote] 远程基座已授权（一键连接）；只回传脱敏元数据")
+        agent.start(in: view.window)
+        refreshSoon()
+    }
+
+    /// 远程通道回调接线（弹窗授权与一键连接共用）。
+    private func wireRemoteAgent(_ agent: LS6RemoteAgent) {
+        agent.snapshotProvider = { [weak self] in self?.remoteSnapshot() ?? LS6RemoteAgent.idleSnapshot() }
+        agent.eventsProvider = { [weak self] in
+            Array((self?.discovery.events ?? []).suffix(20)).map(Self.redactRemoteLog)
+        }
+        agent.logTailProvider = { [weak self] in
+            Array((self?.discovery.events ?? []).suffix(60)).map(Self.redactRemoteLog)
+        }
+        agent.onParamsApplied = { [weak self] version in
+            guard let self else { return }
+            self.requestControl.selectedSegmentIndex = LS6RemoteParams.int("mode") - 1
+            self.applyLS6Mode()
+            self.discovery.recordNetworkStep("[LS6-Remote] 参数已应用，版本=\(version)")
+            self.refreshSoon()
+        }
+        agent.onCommand = { [weak self, weak agent] command in
+            guard let self, let agent, self.remoteAgent === agent else { return }
+            self.handleRemoteCommand(command)
+        }
+        agent.onTerminated = { [weak self, weak agent] reason in
+            guard let self, let agent, self.remoteAgent === agent else { return }
+            self.remoteAgent = nil
+            self.remoteVehicle = nil
+            self.remoteRound = false
+            self.remoteLabel = reason
+            self.refreshSoon()
+        }
+        agent.onLocalStop = { [weak self] in self?.stopRemote("已本地停止远程测试") }
+        agent.onLinkText = { [weak self] text in
+            guard let self, self.remoteAgent != nil else { return }
+            self.remoteLabel = text + " · \(self.remoteCount)/\(LS6RemoteParams.int("maxRounds")) · 点此停止"
+            self.refreshSoon()
+        }
+    }
+
+    /// 日志脱敏：抹掉 IPv4 末段与疑似长数字串（连接码），保留阶段信息。
+    private static func redactRemoteLog(_ line: String) -> String {
+        var out = line
+        out = out.replacingOccurrences(
+            of: #"(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}"#,
+            with: "$1.x", options: .regularExpression)
+        out = out.replacingOccurrences(
+            of: #"\b\d{6}\b"#, with: "******", options: .regularExpression)
+        return String(out.prefix(300))
+    }
+
     private func remoteSnapshot() -> [String: Int] {
         var snap = LS6RemoteAgent.idleSnapshot()
         let ble = discovery.busy ? 2 : (discovery.scanning ? 1 : 0)
@@ -330,6 +385,8 @@ final class CarLinkSetupViewController: UITableViewController {
         snap["net"] = network == nil ? 0 : 1
         snap["kind"] = discovery.requestKind
         snap["diag"] = discovery.events.count
+        snap["paramsVersion"] = LS6RemoteParams.version
+        snap["maxRounds"] = LS6RemoteParams.int("maxRounds")
         if remoteRound {
             snap["state"] = discovery.busy ? 1 : remoteLastState
             snap["elapsed"] = min(120000, max(0, Int(
@@ -341,12 +398,12 @@ final class CarLinkSetupViewController: UITableViewController {
     }
 
     private func handleRemoteCommand(_ command: LS6RemoteCommand) {
-        remoteLabel = "远程在线 · \(remoteCount)/6 · 点此停止"
+        remoteLabel = "远程在线 · \(remoteCount)/\(LS6RemoteParams.int("maxRounds")) · 点此停止"
         refreshSoon()
         switch command.op {
         case 1: // 发起一轮 BLE 建链
             guard !finished, !discovery.busy, !joining, network == nil,
-                  discovery.bluetoothReady, remoteCount < 6,
+                  discovery.bluetoothReady, remoteCount < LS6RemoteParams.int("maxRounds"),
                   command.kind == 1001 || command.kind == 1002,
                   (-1...5000).contains(command.delay) else { return }
             let target = remoteVehicle
@@ -393,6 +450,26 @@ final class CarLinkSetupViewController: UITableViewController {
                 if !discovery.isHoldingNetworkConnection && discovery.busy { discovery.stop() }
                 applyLS6Mode()
             }
+        case 8: // 应用参数（args.params 或 args 本身）
+            let dict = command.args["params"] as? [String: Any] ?? command.args
+            let version = LS6RemoteParams.apply(dict)
+            requestControl.selectedSegmentIndex = LS6RemoteParams.int("mode") - 1
+            applyLS6Mode()
+            discovery.recordNetworkStep("[LS6-Remote] 远程参数已应用，版本=\(version)")
+        case 9: // 清信任
+            if let root = FileManager.default.urls(
+                for: .applicationSupportDirectory, in: .userDomainMask).first?
+                .appendingPathComponent("CarLinkDirect", isDirectory: true) {
+                let removed = CarLinkPairingStore.clearStoredPeers(root: root)
+                discovery.recordNetworkStep("[LS6-Remote] 远程清信任完成，删除=\(removed)")
+            }
+        case 10: // 拉日志尾部：events/logTail 随下一次回传发送
+            discovery.recordNetworkStep("[LS6-Remote] Agent 拉取日志尾部")
+        case 11: // 重置参数为默认
+            let version = LS6RemoteParams.reset()
+            requestControl.selectedSegmentIndex = LS6RemoteParams.int("mode") - 1
+            applyLS6Mode()
+            discovery.recordNetworkStep("[LS6-Remote] 参数已重置，版本=\(version)")
         default:
             break // 0=心跳；未知 op 只确认不执行
         }

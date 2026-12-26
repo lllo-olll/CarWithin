@@ -29,6 +29,8 @@ struct LS6RemoteCommand {
     let delay: Int
     let mode: Int
     let index: Int
+    /// v2 附加参数（op=8 应用参数时为参数字典；其余 op 的 args 原样透传）。
+    var args: [String: Any] = [:]
 }
 
 private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
@@ -69,7 +71,7 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
         params.requiredInterfaceType = .cellular
         let c = NWConnection(host: NWEndpoint.Host(host), port: 443, using: params)
         conn = c
-        let head = "POST /ls6/v1/poll HTTP/1.0\r\nHost: " + host
+        let head = "POST /ls6/v2/poll HTTP/1.0\r\nHost: " + host
             + "\r\nAuthorization: Bearer " + key
             + "\r\nContent-Type: application/json\r\nContent-Length: " + String(body.count)
             + "\r\nConnection: close\r\n\r\n"
@@ -104,7 +106,7 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
             DispatchQueue.main.async {
                 guard let self, let c, self.conn === c else { return }
                 if let bytes { self.buffer.append(bytes) }
-                guard self.buffer.count <= 8192 else { self.finish(); return }
+                guard self.buffer.count <= 65536 else { self.finish(); return }
                 if let split = self.buffer.range(of: Data("\r\n\r\n".utf8)),
                    let header = String(data: self.buffer[..<split.lowerBound], encoding: .utf8) {
                     let body = Data(self.buffer[split.upperBound...])
@@ -113,7 +115,7 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
                         .first(where: { $0.hasPrefix("content-length:") })
                         .flatMap { Int($0.dropFirst(15).trimmingCharacters(in: .whitespaces)) }
                     if eof || length == body.count {
-                        guard words.count > 1, let code = Int(words[1]), body.count <= 1024 else {
+                        guard words.count > 1, let code = Int(words[1]), body.count <= 32768 else {
                             self.finish(); return
                         }
                         self.finish(code, body)
@@ -129,6 +131,11 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
 @MainActor final class LS6RemoteAgent {
     /// 建链页提供当前脱敏快照（不含 ack/stage，由本模块填充）。
     var snapshotProvider: (() -> [String: Int])?
+    /// v2：最近事件摘要与日志尾部（调用方脱敏后提供）。
+    var eventsProvider: (() -> [String])?
+    var logTailProvider: (() -> [String])?
+    /// v2 参数已应用回调（新版本号），建链页据此同步模式等 UI 状态。
+    var onParamsApplied: ((Int) -> Void)?
     /// 收到新指令时回调；重复 id 不会再次回调（幂等）。
     var onCommand: ((LS6RemoteCommand) -> Void)?
     /// 会话被服务端/超时终止时回调，参数为横幅文案。
@@ -168,7 +175,10 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
     private var computerSeen = false
     private var notifiedDone = false
 
-    static let sessionLimit: TimeInterval = 1200
+    /// 会话上限可远程配置，硬上限 3600 秒。
+    static var sessionLimit: TimeInterval {
+        TimeInterval(min(3600, max(60, LS6RemoteParams.int("sessionLimitSec"))))
+    }
     static let silenceLimit: TimeInterval = 150
 
     init(key: String) {
@@ -274,7 +284,8 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
             capture()
             sendIfDue()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.tick() }
+        let interval = Double(min(5000, max(500, LS6RemoteParams.int("pollIntervalMs")))) / 1000
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval) { [weak self] in self?.tick() }
     }
 
     private func capture() {
@@ -315,11 +326,21 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
     }
 
     private func request(_ state: [String: Int]) -> URLRequest {
-        var r = URLRequest(url: URL(string: "https://jingtao.duckdns.org/ls6/v1/poll")!)
+        var r = URLRequest(url: URL(string: "https://jingtao.duckdns.org/ls6/v2/poll")!)
         r.httpMethod = "POST"
         r.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        r.httpBody = try? JSONEncoder().encode(state)
+        // v2 信封：state 保留旧快照字段，params 回传已应用参数与版本，
+        // events/logTail 为脱敏摘要。服务端兼容 v1 时忽略附加字段。
+        let envelope: [String: Any] = [
+            "ack": state["ack"] ?? ack,
+            "state": state,
+            "paramsVersion": LS6RemoteParams.version,
+            "params": LS6RemoteParams.all,
+            "events": eventsProvider?() ?? [],
+            "logTail": logTailProvider?() ?? [],
+        ]
+        r.httpBody = try? JSONSerialization.data(withJSONObject: envelope)
         return r
     }
 
@@ -330,9 +351,21 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
             terminate(reason: "会话已关闭或配对码无效")
             return
         }
-        guard code == 200,
-              let reply = try? JSONDecoder().decode([String: Int].self, from: data),
-              let id = reply["id"], let op = reply["op"] else {
+        // v2 回复为对象 {id,op,args,params,paramsVersion,pc,progress,total}；
+        // v1 回复为纯 [String:Int]。统一归一化为 reply 整数表 + args/params。
+        var reply: [String: Int] = [:]
+        var args: [String: Any] = [:]
+        var incomingParams: [String: Any]?
+        var serverParamsVersion: Int?
+        if code == 200,
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (k, v) in obj { if let n = v as? NSNumber { reply[k] = n.intValue } }
+            args = obj["args"] as? [String: Any] ?? [:]
+            incomingParams = obj["params"] as? [String: Any]
+                ?? args["params"] as? [String: Any]
+            serverParamsVersion = (obj["paramsVersion"] as? NSNumber)?.intValue
+        }
+        guard code == 200, let id = reply["id"], let op = reply["op"] else {
             failures += 1
             if failures >= 2 { useCellular.toggle() }
             let backoff = min(30.0, pow(2.0, Double(min(failures - 1, 5))))
@@ -356,6 +389,13 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
         updateBanner()
         onLinkText?(hostAge >= 0 && hostAge < 6 ? "电脑已连接" : "VPS 在线")
 
+        // 参数下发独立于指令幂等：版本更新即应用并回传新版本。
+        if let incomingParams, !incomingParams.isEmpty,
+           (serverParamsVersion ?? Int.max) > LS6RemoteParams.version {
+            let applied = LS6RemoteParams.apply(incomingParams, serverVersion: serverParamsVersion)
+            onParamsApplied?(applied)
+            capture()
+        }
         // 幂等：id 不大于已确认序号的指令不重复执行，只回传状态。
         if id > ack {
             if op == 2 {
@@ -367,10 +407,11 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
                 ack = id
                 onCommand?(LS6RemoteCommand(
                     id: id, op: op,
-                    kind: reply["kind"] ?? 0,
-                    delay: reply["delay"] ?? -1,
-                    mode: reply["mode"] ?? 0,
-                    index: reply["index"] ?? -1))
+                    kind: (args["kind"] as? NSNumber)?.intValue ?? reply["kind"] ?? 0,
+                    delay: (args["delay"] as? NSNumber)?.intValue ?? reply["delay"] ?? -1,
+                    mode: (args["mode"] as? NSNumber)?.intValue ?? reply["mode"] ?? 0,
+                    index: (args["index"] as? NSNumber)?.intValue ?? reply["index"] ?? -1,
+                    args: args))
                 capture()
             }
         }

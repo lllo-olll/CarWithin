@@ -1647,7 +1647,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     private func planDisplay(for screen: CarScreen?) -> DisplayPlan {
         if carLinkHandoff != nil {
-            return DisplayPlan(width: 1280, height: 640, fps: 30, codec: .h264, iconWidthMM: CarPlayInfo.defaultWidthPhysicalMM)
+            return DisplayPlan(width: LS6RemoteParams.int("canvasWidth"), height: LS6RemoteParams.int("canvasHeight"), fps: LS6RemoteParams.int("canvasFps"), codec: .h264, iconWidthMM: CarPlayInfo.defaultWidthPhysicalMM)
         }
         if let importedVehicle, importedVehicle.engine.usesDeclaredProtocol {
             let canvas = importedVehicle.initialCanvas()

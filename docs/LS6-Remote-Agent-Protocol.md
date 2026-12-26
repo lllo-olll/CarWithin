@@ -1,37 +1,105 @@
-# LS6 远程 Agent 协议（V13-Remote，分支 ls6-remote-agent）
+# LS6 万能远程基座协议（分支 ls6-remote-agent）
 
-端点不变：`POST https://jingtao.duckdns.org/ls6/v1/poll`，`Authorization: Bearer <32位临时配对码>`。
-请求与回复均为 `[String: Int]` JSON，与旧远程版兼容，服务端无需改动即可用；
-新增字段均为可选，服务端同步支持后解锁远程扫描/选车/切模式。
+目标：调参数/换方案不再重打包 IPA。用户在建链页点「远程」一键连接
+（固定密码首次输入存 iOS 钥匙串），Agent 远程扫描、选车、建链、切模式、
+下发任意参数、清信任、拉脱敏日志、停止。本地点横幅/远程行、切后台
+（未取网络参数时）立即停止；横幅常驻提示远程控制中。
 
-## 手机 → 服务端（状态快照）
+## 鉴权
 
-旧字段保留：`ack` 已执行指令序号、`state` 阶段（0 空闲/1 建链中/5 本轮结束/
-6 已取网络参数/7 失败/8 网络交接/4 协商/9 结束）、`kind` 请求类型、
-`delay`、`elapsed` 本轮毫秒、`sent/write/sub/subcode/first/size/bytes/count/error`
-（本版 BLE 细粒度计时未填充时为 -1/0）。
-新增：`ble`（0 空闲/1 扫描/2 建链/3 保持连接）、`devices` 候选数、
-`rssi` 最强信号、`mode` 当前模式 1–6、`round` 已执行轮次、`net` 是否已取参数、
-`stage` 交接后阶段、`diag` 诊断事件数。
-只回传元数据：不含连接码、SSID、口令、密钥、身份文件；配对码只存内存。
+固定密码：App 请求头 `Authorization: Bearer <固定密码>`。
+服务端只存密码 SHA-256 哈希（环境变量 `LS6_BRIDGE_PASSWORD_SHA256` 或
+600 权限文件 `LS6_BRIDGE_PASSWORD_FILE`），仓库与文档只写占位符
+`<FIXED_PASSWORD>`，真实密码由部署方另行配置，绝不进仓库。
+v1 临时 ticket 机制保留兼容（admin 生成，32 位，限时）。
 
-## 服务端 → 手机（指令）
+## 端点
 
-必备：`id` 单调递增序号、`op`、`kind`、`delay`；可选：`pc` 电脑心跳秒数、
-`progress`、`total`、`mode`、`index`。
-`id` 不大于手机已确认序号的指令不重复执行（幂等），只回传状态。
+- `POST https://jingtao.duckdns.org/ls6/v2/poll`（App ↔ 服务端，固定密码）
+- `POST https://jingtao.duckdns.org/ls6/v1/poll`（兼容旧版，`[String:Int]`）
+- admin 仅本机（127.0.0.1 control 端口，见 `server/ls6-bridge/README.md`）：
+  `status` / `set_params` / `action` / `log` / `ticket` / `reset_params`。
+- 公网其余路径一律 404；nginx 只代理两个 poll 路径。
 
-| op | 语义 | 参数 |
+## v2 请求（手机 → 服务端）
+
+```json
+{
+  "ack": 12,
+  "state": {"state":1,"ble":2,"devices":1,"rssi":-55,"mode":3,"round":2,
+            "net":0,"kind":1002,"diag":40,"paramsVersion":5,"maxRounds":6,
+            "elapsed":3200,"error":-1},
+  "paramsVersion": 5,
+  "params": {"mode":3,"subscribeMs":-1},
+  "events": ["脱敏事件摘要…"],
+  "logTail": ["脱敏日志尾部…"]
+}
+```
+
+只回传元数据：不含连接码、SSID、Wi-Fi 口令、密钥、身份文件；
+日志尾部抹掉 IPv4 末段与 6 位数字串。
+
+## v2 回复（服务端 → 手机）
+
+```json
+{"id":13,"op":8,"args":{"params":{"mode":4,"subscribeMs":500}},
+ "params":{"mode":4},"paramsVersion":6,"pc":1,"progress":0,"total":0}
+```
+
+`id` 单调递增，手机对 `id <= ack` 的指令不重复执行（幂等）。
+参数下发独立于指令：`paramsVersion` 大于手机已应用版本即合并应用，
+下一次回传带新版本与全量已应用参数（含未知键原样保存）。
+
+## 动作 op
+
+| op | 语义 | args |
 |---|---|---|
-| 0 | 心跳，仅回传状态 | — |
-| 1 | 发起一轮 BLE 建链（上限 6 轮） | kind=1001/1002，delay=-1…5000（4999=先订阅兼容） |
+| 0 | 心跳 | — |
+| 1 | 发起一轮 BLE 建链 | kind=1001/1002，delay=-1…5000 |
 | 2 | 停止整个远程会话 | — |
-| 3 | 扫描开关 | kind 0=停，1=开始 |
-| 4 | 选择候选车机 | index 序号，缺省/越界选信号最强 |
+| 3 | 扫描开关 | kind 0=停 1=开始 |
+| 4 | 选择候选车机 | index，缺省最强信号 |
 | 5 | 切换 BLE 模式 | mode=1…6 |
-| 6 | 立即回传诊断摘要 | — |
+| 6 | 诊断摘要 | — |
 | 7 | 停止当前轮次，保留会话 | — |
+| 8 | 应用参数 | params 字典 |
+| 9 | 清除配对信任 | — |
+| 10 | 拉日志尾部 | — |
+| 11 | 重置参数为默认 | — |
 
-未知 op 只确认不执行。会话上限 20 分钟；服务端 150 秒无成功回传手机自动终止；
-403/400 立即终止。手机本地点横幅/远程行、切后台（未取参数时）立即停止并回传 state=9。
-网络失败指数退避 1/2/4/8/16 秒封顶 30 秒，连续失败切蜂窝通道（车机热点无外网时）。
+未知 op 只确认不执行。
+
+## 参数清单（已知键，未知键保存并回传）
+
+| 键 | 类型/范围 | 默认 | 生效通道 |
+|---|---|---|---|
+| mode | int 1–6 | 3 | 建链页模式 |
+| subscribeMs | int -1…5000 | -1 | LS6.json |
+| keepWaitingOnError10 | bool | true | LS6.json |
+| bootstrapTimeoutSec | int 10–60 | 30 | LS6.json timeoutSeconds |
+| requestKind | int 1001/1002 | 1002 | 下一轮建链 |
+| comparisonDelayMs | int -1…5000 | -1 | 建链 delay |
+| askPin | bool | false | UserDefaults ls6AskPin |
+| negotiationTimeoutSec | int 5–120 | 30 | env LS6_NEG_TIMEOUT_SECS（Rust） |
+| dialEnabled | bool | true | env LS6_DIAL_ENABLED（Rust） |
+| dialDelaySec | int 0–30 | 3 | env LS6_DIAL_DELAY_SECS（Rust） |
+| canvasWidth/Height/Fps | int | 1280/640/30 | CarPlay 画布 |
+| audioEnabled | bool | false | 参数仓（见未接入说明） |
+| logVerbose | int 0–2 | 1 | env LS6_LOG_VERBOSE |
+| sessionLimitSec | int 60–3600（硬上限） | 1200 | 远程会话 |
+| maxRounds | int 1–20（硬上限） | 6 | 建链轮次 |
+| pollIntervalMs | int 500–5000 | 1000 | 轮询节奏 |
+
+参数持久化在手机 UserDefaults，重启保留；`reset_params`/op11 恢复默认。
+
+## 未接入项
+
+- audioEnabled：CarLink 音频路径当前写死关闭，参数已入仓，接入需改
+  CarLinkVehicle 音频宣告，下一版处理。
+- BLE 逐回调计时（sent/write/sub/first）未填充，状态以阶段/轮次/耗时为主。
+
+## 部署
+
+服务端代码在 `server/ls6-bridge/`，部署步骤见其 README（systemd、
+nginx 只代理 poll、密码哈希占位符、admin 本机用法）。App 产物
+`LS6-Remote-unsigned-<os>`，仅 ls6-remote-agent 分支触发打包。

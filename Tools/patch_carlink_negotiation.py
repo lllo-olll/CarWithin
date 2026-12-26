@@ -93,17 +93,23 @@ replace_once(
 replace_once(
     session,
     "        let deadline = (self.options.clock)() + Duration::from_secs(10);",
-    "        // LS6 V12: 10s -> 30s; the LS6 sits at 70% without dialing back,\n"
-    "        // and the dial-out fallback below needs room to run.\n"
-    "        let deadline = (self.options.clock)() + Duration::from_secs(30);",
+    "        // LS6 V12/Remote: negotiation timeout from remote params env\n"
+    "        // LS6_NEG_TIMEOUT_SECS (default 30, clamp 5..120).\n"
+    "        let neg_secs = std::env::var(\"LS6_NEG_TIMEOUT_SECS\").ok()\n"
+    "            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(30).clamp(5, 120);\n"
+    "        let deadline = (self.options.clock)() + Duration::from_secs(neg_secs);",
 )
 
 # --- session: 等待状态日志 + 主动拨号兜底 ---
 replace_once(
     session,
-    """        let deadline = (self.options.clock)() + Duration::from_secs(30);
+    """        let neg_secs = std::env::var("LS6_NEG_TIMEOUT_SECS").ok()
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(30).clamp(5, 120);
+        let deadline = (self.options.clock)() + Duration::from_secs(neg_secs);
         let mut started_playing = false;""",
-    """        let deadline = (self.options.clock)() + Duration::from_secs(30);
+    """        let neg_secs = std::env::var("LS6_NEG_TIMEOUT_SECS").ok()
+            .and_then(|v| v.parse::<u64>().ok()).unwrap_or(30).clamp(5, 120);
+        let deadline = (self.options.clock)() + Duration::from_secs(neg_secs);
         let negotiation_started = (self.options.clock)();
         let mut next_wait_log = negotiation_started;
         let mut fallback_dialed = false;
@@ -134,8 +140,12 @@ replace_once(
                         fallback_dialed,
                     ));
                 }
-                if !fallback_dialed
-                    && now.duration_since(negotiation_started) >= Duration::from_secs(3)
+                let dial_enabled = std::env::var("LS6_DIAL_ENABLED")
+                    .map(|v| v != "0").unwrap_or(true);
+                let dial_delay = std::env::var("LS6_DIAL_DELAY_SECS").ok()
+                    .and_then(|v| v.parse::<u64>().ok()).unwrap_or(3).min(30);
+                if dial_enabled && !fallback_dialed
+                    && now.duration_since(negotiation_started) >= Duration::from_secs(dial_delay)
                     && !owner.sockets.contains_key(&ports.control)
                 {
                     fallback_dialed = true;
