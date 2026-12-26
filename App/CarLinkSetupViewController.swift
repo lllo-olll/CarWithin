@@ -51,7 +51,7 @@ final class CarLinkSetupViewController: UITableViewController {
     // LS6 V13-Remote：远程 Agent 通道。授权一次后 Agent 可远程扫描/选车/建链/
     // 切模式/停止/拉诊断；本地点远程行或横幅、切后台（未取参数时）立即停止。
     private var remoteAgent: LS6RemoteAgent?
-    private var remoteLabel = "远程测试 · 未连接"
+    private var remoteLabel = "开始"
     private var remoteVehicle: CarLinkCandidate?
     private var remoteRound = false
     private var remoteCount = 0
@@ -59,6 +59,11 @@ final class CarLinkSetupViewController: UITableViewController {
     private var remoteLastState = 0
     /// op1 无候选时挂起的自动连接指令：自动扫描、发现即连，超时放弃。
     private var pendingRemoteAutoConnect: LS6RemoteCommand?
+    /// 最近一轮远程建链指令（失败自动快速重试复用）；op7/停止时清除抑制重试。
+    private var lastRemoteCommand: LS6RemoteCommand?
+    private var lastStuckKey = ""
+    private var lastTableReload: TimeInterval = 0
+    private var joiningSince: TimeInterval = 0
     private var pendingRemoteAutoDeadline: TimeInterval = 0
     // 步进模式（stepMode 远程开关，默认关）：阶段边界暂停等 Agent 指令。
     // stage: 0空闲 1扫描 2 BLE建链(连接/写/订阅/等回复) 3加Wi-Fi 4配对认证 5协商 6播放 7结束/失败
@@ -262,6 +267,7 @@ final class CarLinkSetupViewController: UITableViewController {
         agent.stop(reason: info)
         remoteVehicle = nil
         pendingRemoteAutoConnect = nil
+        lastRemoteCommand = nil
         remoteLabel = info
         if remoteRound {
             remoteRound = false
@@ -308,7 +314,7 @@ final class CarLinkSetupViewController: UITableViewController {
             self.remoteCount = 0
             self.remoteRound = false
             self.remoteLastState = 0
-            self.remoteLabel = "正在连接 · 点此停止"
+            self.remoteLabel = "开始 · 正在连接 · 点此停止"
             let agent = LS6RemoteAgent(key: key)
             self.remoteAgent = agent
             self.wireRemoteAgent(agent)
@@ -338,7 +344,7 @@ final class CarLinkSetupViewController: UITableViewController {
         remoteCount = 0
         remoteRound = false
         remoteLastState = 0
-        remoteLabel = "正在连接 · 点此停止"
+        remoteLabel = "开始 · 正在连接 · 点此停止"
         let agent = LS6RemoteAgent(key: key)
         remoteAgent = agent
         wireRemoteAgent(agent)
@@ -357,6 +363,25 @@ final class CarLinkSetupViewController: UITableViewController {
             Array((self?.discovery.events ?? []).suffix(60)).map(Self.redactRemoteLog)
         }
         agent.stepInfoProvider = { [weak self] in self?.stepInfo() ?? [:] }
+        agent.stuckInfoProvider = { [weak self] in self?.stuckInfo() ?? [:] }
+        // 快速确认：本轮失败快速退出后，间隔 retryIntervalMs 自动重试下一轮，
+        // 多轮快速撞；成功取参、步进模式、达轮次上限或用户/Agent 停止时不重试。
+        discovery.onAttemptEnded = { [weak self] received in
+            guard let self, self.remoteAgent != nil, self.remoteRound else { return }
+            self.remoteRound = false
+            self.remoteLastState = received ? 6 : 5
+            guard !received, !self.stepMode, LS6RemoteParams.bool("autoRetry"),
+                  self.network == nil, !self.finished,
+                  self.remoteCount < LS6RemoteParams.int("maxRounds"),
+                  let command = self.lastRemoteCommand else { return }
+            let delay = Double(LS6RemoteParams.int("retryIntervalMs")) / 1000
+            self.discovery.recordNetworkStep("[LS6-Remote] 本轮未通，\(Int(delay * 1000))ms 后自动快速重试下一轮（\(self.remoteCount)/\(LS6RemoteParams.int("maxRounds"))）")
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.remoteAgent != nil, !self.discovery.busy,
+                      self.network == nil, !self.finished else { return }
+                self.startRemoteRound(command)
+            }
+        }
         agent.onParamsApplied = { [weak self] version in
             guard let self else { return }
             self.requestControl.selectedSegmentIndex = LS6RemoteParams.int("mode") - 1
@@ -378,8 +403,11 @@ final class CarLinkSetupViewController: UITableViewController {
         }
         agent.onLocalStop = { [weak self] in self?.stopRemote("已本地停止远程测试") }
         agent.onLinkText = { [weak self] text in
+            // 文案稳定：只在链路类别变化时更新，不随轮询刷新闪烁。
             guard let self, self.remoteAgent != nil else { return }
-            self.remoteLabel = text + " · \(self.remoteCount)/\(LS6RemoteParams.int("maxRounds")) · 点此停止"
+            let label = "开始 · " + text + " · 点此停止"
+            guard label != self.remoteLabel else { return }
+            self.remoteLabel = label
             self.refreshSoon()
         }
     }
@@ -409,6 +437,10 @@ final class CarLinkSetupViewController: UITableViewController {
         snap["diag"] = discovery.events.count
         snap["paramsVersion"] = LS6RemoteParams.version
         snap["maxRounds"] = LS6RemoteParams.int("maxRounds")
+        let stuck = stuckInfo()
+        snap["stuck"] = stuck.isEmpty ? 0 : 1
+        snap["stuckAgeMs"] = (stuck["ageMs"] as? Int) ?? 0
+        snap["phaseAgeMs"] = discovery.phaseAgeMs
         snap["stepMode"] = stepMode ? 1 : 0
         snap["stepStage"] = stepStage
         snap["stepPaused"] = stepPaused ? 1 : 0
@@ -440,7 +472,7 @@ final class CarLinkSetupViewController: UITableViewController {
             // 无候选：一键到底——自动扫描，发现即连，不用 Agent 分两步掐时间。
             if pendingRemoteAutoConnect == nil {
                 pendingRemoteAutoConnect = command
-                pendingRemoteAutoDeadline = ProcessInfo.processInfo.systemUptime + 25
+                pendingRemoteAutoDeadline = ProcessInfo.processInfo.systemUptime + 12
                 remoteLastState = 7
                 discovery.recordNetworkStep("[LS6-Remote] 无候选，自动扫描并等待发现即连")
                 if !discovery.scanning { discovery.startScan() }
@@ -452,6 +484,7 @@ final class CarLinkSetupViewController: UITableViewController {
         let ageMs = max(0, Int((ProcessInfo.processInfo.systemUptime - target.lastSeenAt) * 1000))
         discovery.recordNetworkStep("[LS6-Remote] 选用候选：来源=\(locked != nil ? "Agent锁定" : "最新发现")，RSSI=\(target.rssi)dBm，发现距今=\(ageMs)ms，候选总数=\(discovery.devices.count)，扫描中=\(discovery.scanning)")
         remoteVehicle = target
+        lastRemoteCommand = command
         remoteCount += 1
         remoteRound = true
         remoteLastState = 1
@@ -463,8 +496,19 @@ final class CarLinkSetupViewController: UITableViewController {
         discovery.ls6Wait = command.delay != 4999
         prepareConnection(target)
         if !discovery.busy {
+            // 未真正发起（如候选失效）：快速重试，不等卡顿阈值。
             remoteRound = false
             remoteLastState = 7
+            if !stepMode, LS6RemoteParams.bool("autoRetry"),
+               remoteCount < LS6RemoteParams.int("maxRounds") {
+                let delay = Double(LS6RemoteParams.int("retryIntervalMs")) / 1000
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, self.remoteAgent != nil, !self.discovery.busy,
+                          self.network == nil, !self.finished,
+                          let command = self.lastRemoteCommand else { return }
+                    self.startRemoteRound(command)
+                }
+            }
         }
     }
 
@@ -481,11 +525,64 @@ final class CarLinkSetupViewController: UITableViewController {
             } else if ProcessInfo.processInfo.systemUptime >= self.pendingRemoteAutoDeadline {
                 self.pendingRemoteAutoConnect = nil
                 self.remoteLastState = 7
-                self.discovery.recordNetworkStep("[LS6-Remote] 自动扫描 25 秒未发现候选，本轮放弃")
+                self.discovery.recordNetworkStep("[LS6-Remote] 自动扫描 12 秒未发现候选，本轮放弃")
                 self.remoteAgent?.refreshNow()
             } else {
                 self.scheduleRemoteAutoConnectCheck()
             }
+        }
+    }
+
+    // MARK: - 卡顿检测与提醒
+
+    /// 卡顿判定：某阶段停留超过 stuckThresholdSec（默认 10s）无进展。
+    /// 返回 stage/ageMs/suggestion；无卡顿返回空。建议文案稳定不闪烁，
+    /// 说明卡在哪、可能需要用户手动操作什么；同时经 stuck 字段回传 Agent。
+    private func stuckInfo() -> [String: Any] {
+        guard remoteAgent != nil else { return [:] }
+        let thresholdMs = LS6RemoteParams.int("stuckThresholdSec") * 1000
+        if joining, joiningSince > 0 {
+            let age = Int((ProcessInfo.processInfo.systemUptime - joiningSince) * 1000)
+            if age >= thresholdMs {
+                return ["stage": "wifi", "ageMs": age,
+                        "suggestion": "卡在加入车机 Wi-Fi：请看车机/系统弹窗，必要时手动加入车机热点后返回"]
+            }
+        }
+        if discovery.busy, discovery.phaseAgeMs >= thresholdMs {
+            let suggestion: String
+            switch discovery.phaseName {
+            case "建立 BLE 连接":
+                suggestion = "卡在 BLE 连接：请确认车机停在 CarLink 配对页，必要时刷新车机页面"
+            case "等待车机网络参数", "订阅网络引导回复":
+                suggestion = "卡在等待车机回复：请刷新车机 CarLink 页面，必要时重启 App 再点开始"
+            default:
+                suggestion = "卡在\(discovery.phaseName)：可能需要刷新车机页面或重启 App"
+            }
+            return ["stage": discovery.phaseName, "ageMs": discovery.phaseAgeMs,
+                    "suggestion": suggestion]
+        }
+        if remoteRound, remoteRoundStarted > 0, network == nil {
+            let age = Int((ProcessInfo.processInfo.systemUptime - remoteRoundStarted) * 1000)
+            if age >= max(thresholdMs, 15000) {
+                return ["stage": "round", "ageMs": age,
+                        "suggestion": "本轮长时间无进展：可能需要刷新车机页面，或重启 App 再点开始"]
+            }
+        }
+        return [:]
+    }
+
+    /// 本地卡顿提醒：同一卡点只提醒一次（文案稳定），解除后可再提醒。
+    private func checkStuck() {
+        let stuck = stuckInfo()
+        let key = (stuck["stage"] as? String ?? "") + "|" + (stuck["suggestion"] as? String ?? "")
+        guard key != lastStuckKey else { return }
+        lastStuckKey = key
+        if let suggestion = stuck["suggestion"] as? String, !suggestion.isEmpty {
+            message = suggestion
+            discovery.recordNetworkStep("[LS6-Remote] 卡顿提醒：\(suggestion)")
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            remoteAgent?.refreshNow()
+            refreshSoon()
         }
     }
 
@@ -571,8 +668,6 @@ final class CarLinkSetupViewController: UITableViewController {
     }
 
     private func handleRemoteCommand(_ command: LS6RemoteCommand) {
-        remoteLabel = "远程在线 · \(remoteCount)/\(LS6RemoteParams.int("maxRounds")) · 点此停止"
-        refreshSoon()
         switch command.op {
         case 1: // 发起一轮 BLE 建链（步进模式下先暂停，等 op12 推进）
             if stepMode && !stepPaused {
@@ -598,8 +693,9 @@ final class CarLinkSetupViewController: UITableViewController {
             applyLS6Mode()
         case 6: // 诊断摘要：快照已随回传发送，日志留痕
             discovery.recordNetworkStep("[LS6 V13-Remote] Agent 拉取诊断摘要：轮次=\(remoteCount)，候选=\(displayedDevices.count)，事件=\(discovery.events.count)")
-        case 7: // 停止当前轮次，保留会话
+        case 7: // 停止当前轮次，保留会话（同时抑制自动重试）
             pendingRemoteAutoConnect = nil
+            lastRemoteCommand = nil
             if remoteRound {
                 remoteRound = false
                 remoteLastState = 5
@@ -702,6 +798,13 @@ final class CarLinkSetupViewController: UITableViewController {
                 self.refreshSoon()
                 return
             }
+            // 远程模式下整表刷新节流（≥2 秒一次），界面不随广播/轮询闪烁。
+            let now = ProcessInfo.processInfo.systemUptime
+            if self.remoteAgent != nil, now - self.lastTableReload < 2 {
+                self.refreshSoon()
+                return
+            }
+            self.lastTableReload = now
             self.displayedDevices = self.discovery.devices
             self.requestControl.isEnabled = self.remoteAgent == nil && !self.discovery.busy && !self.joining
             self.tableView.reloadData()
@@ -712,6 +815,7 @@ final class CarLinkSetupViewController: UITableViewController {
 
     /// 仅当前内存中的口令在 90 秒内可用于新操作；过期会使未完成的取址失效。
     private func expireCredentials() {
+        checkStuck()
         discovery.expireNetworkInformation()
         guard network != nil, ProcessInfo.processInfo.systemUptime >= credentialDeadline else { return }
         network = nil
@@ -730,7 +834,7 @@ final class CarLinkSetupViewController: UITableViewController {
     override func numberOfSections(in tableView: UITableView) -> Int { 3 }
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch section {
-        case 0: return 4
+        case 0: return remoteAgent == nil ? 4 : 2
         case 1: return max(displayedDevices.count, 1)
         default: return network == nil ? 1 : 5
         }
@@ -751,6 +855,18 @@ final class CarLinkSetupViewController: UITableViewController {
         cell.textLabel?.numberOfLines = 0
         cell.detailTextLabel?.numberOfLines = 0
         if indexPath.section == 0 {
+            // 远程模式：模式与扫描由 Agent 自动处理，不让用户手动选；
+            // 只显示状态与「开始」入口。唯一需用户输入的是连接码弹窗。
+            if remoteAgent != nil {
+                if indexPath.row == 0 {
+                    cell.textLabel?.text = message
+                } else {
+                    cell.textLabel?.text = remoteLabel
+                    cell.textLabel?.textColor = .systemRed
+                    cell.detailTextLabel?.text = "模式与扫描已自动处理 · 出现连接码时请填入 · 点此停止"
+                }
+                return cell
+            }
             switch indexPath.row {
             case 0:
                 cell.textLabel?.text = "模式 " + String(requestControl.selectedSegmentIndex + 1)
@@ -763,8 +879,7 @@ final class CarLinkSetupViewController: UITableViewController {
             case 3:
                 cell.textLabel?.text = remoteLabel
                 cell.textLabel?.textColor = remoteAgent == nil ? .systemBlue : .systemRed
-                cell.detailTextLabel?.text = remoteAgent == nil
-                    ? "粘贴临时码授权后，Agent 远程扫描选车建链" : "远程控制中 · 保持前台 · 点此停止"
+                cell.detailTextLabel?.text = "点开始后模式与扫描自动处理，只需在出现时填连接码"
             default: break
             }
         } else if indexPath.section == 1 {
@@ -795,7 +910,9 @@ final class CarLinkSetupViewController: UITableViewController {
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         expireCredentials()
-        if indexPath.section == 0 && indexPath.row == 3 { configureRemote(); return }
+        if indexPath.section == 0 && indexPath.row == (remoteAgent == nil ? 3 : 1) {
+            configureRemote(); return
+        }
         guard !finished, !joining, remoteAgent == nil else { return }
         if indexPath.section == 0 && indexPath.row == 1 {
             guard !discovery.busy else { return }
@@ -853,6 +970,7 @@ final class CarLinkSetupViewController: UITableViewController {
         let token = UUID()
         attempt = token
         joining = true
+        joiningSince = ProcessInfo.processInfo.systemUptime
         message = "正在请求系统加入车机网络，请处理 iOS 的连接提示。"
         let configuration = NEHotspotConfiguration(ssid: network.ssid, passphrase: network.passphrase, isWEP: false)
         // 去系统设置或暂时后台时也保留已加入的网络；临时加入在后台超过 15 秒后会断开。
@@ -973,12 +1091,13 @@ final class CarLinkSetupViewController: UITableViewController {
             guard let self, self.attempt == token, !self.finished else { return }
             monitor.cancel()
             self.joining = false
-            self.discovery.recordNetworkStep("读取网络地址超时：15 秒内未取得有效 IPv4 网关")
-            self.message = "15 秒内未取得有效 IPv4 网关，尚未进入 CarLink 配对。请核对系统 Wi-Fi 或重新发起蓝牙建链。"
+            let limit = LS6RemoteParams.int("wifiJoinTimeoutSec")
+            self.discovery.recordNetworkStep("读取网络地址超时：\(limit) 秒内未取得有效 IPv4 网关")
+            self.message = "\(limit) 秒内未取得有效 IPv4 网关，尚未进入 CarLink 配对。请核对系统 Wi-Fi 或重新发起蓝牙建链。"
             self.refreshSoon()
         }
         networkTimeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(LS6RemoteParams.int("wifiJoinTimeoutSec")), execute: timeout)
         refreshSoon()
     }
 

@@ -91,6 +91,23 @@ nextAction/stageAgeMs`；state 整数表同步 `stepMode/stepStage/stepPaused/st
 
 未知 op 只确认不执行。
 
+## 界面、卡顿与快速确认
+
+- 界面只显示「开始」与稳定状态文案：横幅/状态行不随轮询刷新闪烁，
+  只在阶段/链路类别/卡顿变化时更新，不显示秒数计数。远程模式下
+  模式与扫描入口隐藏，Agent 自动选模式/扫描/选车；唯一需用户输入
+  的是连接码弹窗。
+- 卡顿：某阶段停留超过 stuckThresholdSec（默认 10s）无进展时，
+  App 本地显示稳定提醒（卡在哪、可能需要手动操作什么，如刷新车机
+  页面/手动加入热点/重启 App），同一卡点只提醒一次；状态信封增加
+  `stuck` 对象（stage/ageMs/suggestion），state 整数表同步
+  `stuck/stuckAgeMs/phaseAgeMs`，服务端 admin status 返回 `stuck`。
+- 快速确认：跑不通快速退出本轮并自动重试（autoRetry 默认开，
+  间隔 retryIntervalMs 默认 1s，最多 maxRounds 默认 12 轮），
+  不一轮耗 30–100s。分段默认：BLE 连接 8s、等回复 10s、
+  整轮 BLE 引导 12s（LS6 回复约 2.6s，余量充足）、Wi-Fi 取址
+  20s（交接约 12s，不误杀正常流程）。步进模式下不自动重试。
+
 ## 参数清单（已知键，未知键保存并回传）
 
 | 键 | 类型/范围 | 默认 | 生效通道 |
@@ -98,7 +115,13 @@ nextAction/stageAgeMs`；state 整数表同步 `stepMode/stepStage/stepPaused/st
 | mode | int 1–6 | 3 | 建链页模式 |
 | subscribeMs | int -1…5000 | -1 | LS6.json |
 | keepWaitingOnError10 | bool | true | LS6.json |
-| bootstrapTimeoutSec | int 10–60 | 30 | LS6.json timeoutSeconds |
+| bootstrapTimeoutSec | int 5–60 | 12 | LS6.json timeoutSeconds（整轮 BLE 引导） |
+| bleConnectTimeoutSec | int 3–30 | 8 | LS6.json（BLE 连接快速失败） |
+| replyTimeoutSec | int 3–30 | 10 | LS6.json（等写响应/回复/订阅） |
+| wifiJoinTimeoutSec | int 10–60 | 20 | Wi-Fi 取址（交接约 12s，保留余量） |
+| autoRetry | bool | true | 本轮失败后自动快速重试下一轮 |
+| retryIntervalMs | int 200–10000 | 1000 | 自动重试间隔 |
+| stuckThresholdSec | int 5–60 | 10 | 卡顿判定阈值 |
 | requestKind | int 1001/1002 | 1002 | 下一轮建链 |
 | comparisonDelayMs | int -1…5000 | -1 | 建链 delay |
 | stepMode | bool | false | 步进模式阶段暂停 |
@@ -110,7 +133,7 @@ nextAction/stageAgeMs`；state 整数表同步 `stepMode/stepStage/stepPaused/st
 | audioEnabled | bool | false | 参数仓（见未接入说明） |
 | logVerbose | int 0–2 | 1 | env LS6_LOG_VERBOSE |
 | sessionLimitSec | int 60–3600（硬上限） | 1200 | 远程会话 |
-| maxRounds | int 1–20（硬上限） | 6 | 建链轮次 |
+| maxRounds | int 1–20（硬上限） | 12 | 建链轮次（快速多轮撞） |
 | pollIntervalMs | int 500–5000 | 1000 | 轮询节奏 |
 
 参数持久化在手机 UserDefaults，重启保留；`reset_params`/op11 恢复默认。

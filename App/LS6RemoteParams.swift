@@ -12,15 +12,21 @@ enum LS6RemoteParams {
 
     /// 已知键默认值与范围（int 键）。bool/string 键见 boolDefaults。
     static let intDefaults: [String: Int] = [
-        "mode": 3, "subscribeMs": -1, "bootstrapTimeoutSec": 30,
+        "mode": 3, "subscribeMs": -1, "bootstrapTimeoutSec": 12,
+        "bleConnectTimeoutSec": 8, "replyTimeoutSec": 10,
+        "wifiJoinTimeoutSec": 20, "retryIntervalMs": 1000,
+        "stuckThresholdSec": 10,
         "requestKind": 1002, "comparisonDelayMs": -1,
         "negotiationTimeoutSec": 30, "dialDelaySec": 3,
         "canvasWidth": 1280, "canvasHeight": 640, "canvasFps": 30,
-        "logVerbose": 1, "sessionLimitSec": 1200, "maxRounds": 6,
+        "logVerbose": 1, "sessionLimitSec": 1200, "maxRounds": 12,
         "pollIntervalMs": 1000,
     ]
     static let intRanges: [String: ClosedRange<Int>] = [
-        "mode": 1...6, "subscribeMs": -1...5000, "bootstrapTimeoutSec": 10...60,
+        "mode": 1...6, "subscribeMs": -1...5000, "bootstrapTimeoutSec": 5...60,
+        "bleConnectTimeoutSec": 3...30, "replyTimeoutSec": 3...30,
+        "wifiJoinTimeoutSec": 10...60, "retryIntervalMs": 200...10000,
+        "stuckThresholdSec": 5...60,
         "requestKind": 1001...1002, "comparisonDelayMs": -1...5000,
         "negotiationTimeoutSec": 5...120, "dialDelaySec": 0...30,
         "canvasWidth": 640...2560, "canvasHeight": 360...1600, "canvasFps": 15...60,
@@ -30,6 +36,7 @@ enum LS6RemoteParams {
     static let boolDefaults: [String: Bool] = [
         "keepWaitingOnError10": true, "askPin": false,
         "dialEnabled": true, "audioEnabled": false, "stepMode": false,
+        "autoRetry": true,
     ]
 
     static var version: Int { UserDefaults.standard.integer(forKey: versionKey) }
@@ -89,6 +96,8 @@ enum LS6RemoteParams {
             "subscribeMs": int("subscribeMs"),
             "keepWaitingOnError10": bool("keepWaitingOnError10"),
             "timeoutSeconds": int("bootstrapTimeoutSec"),
+            "bleConnectTimeoutSeconds": int("bleConnectTimeoutSec"),
+            "replyTimeoutSeconds": int("replyTimeoutSec"),
         ]
         if let dir = try? FileManager.default.url(
             for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true),

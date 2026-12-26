@@ -98,6 +98,7 @@ class BridgeState:
         self.last_seen_at: float | None = None
         self.last_state: dict = {}
         self.last_step: dict = {}
+        self.last_stuck: dict = {}
         self.client_params_version: int | None = None
         self.client_params: dict = {}
         self.events: deque = deque(maxlen=MAX_EVENTS)
@@ -256,6 +257,9 @@ class BridgeState:
         step = body.get("step", {})
         if not isinstance(step, dict):
             raise ValueError("step must be an object")
+        stuck = body.get("stuck", {})
+        if not isinstance(stuck, dict):
+            raise ValueError("stuck must be an object")
         log_tail = body.get("logTail", [])
         if not _is_int(ack) or ack < 0:
             raise ValueError("ack must be a non-negative integer")
@@ -280,6 +284,7 @@ class BridgeState:
             self.last_seen_at = now
             self.last_state = state
             self.last_step = step
+            self.last_stuck = stuck
             self.client_params_version = client_version
             self.client_params = client_params
             for event in events:
@@ -327,6 +332,7 @@ class BridgeState:
                 "lastSeenAgeSeconds": age,
                 "state": self.last_state,
                 "step": self.last_step,
+                "stuck": self.last_stuck,
                 "clientParamsVersion": self.client_params_version,
                 "clientParams": self.client_params,
                 "params": dict(self.params),

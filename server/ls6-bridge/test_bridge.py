@@ -289,10 +289,14 @@ class TestPersistence(unittest.TestCase):
             self.assertEqual(state.enqueue_action(name, {})["op"], op)
         state.poll_v2({"ack": 0, "state": {"stepStage": 3},
                        "step": {"stageName": "wifi", "paused": True,
-                                "nextAction": "advance_join_wifi"}})
+                                "nextAction": "advance_join_wifi"},
+                       "stuck": {"stage": "wifi", "ageMs": 12000,
+                                 "suggestion": "manual join"}})
         status = state.status()
         self.assertEqual(status["step"]["stageName"], "wifi")
         self.assertTrue(status["step"]["paused"])
+        self.assertEqual(status["stuck"]["stage"], "wifi")
+        self.assertEqual(status["stuck"]["ageMs"], 12000)
 
 
 if __name__ == "__main__":

@@ -137,6 +137,8 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
     var logTailProvider: (() -> [String])?
     /// 步进模式状态（stageName/paused/nextAction 等字符串字段）。
     var stepInfoProvider: (() -> [String: Any])?
+    /// 卡顿信息（stage/ageMs/suggestion），无卡顿返回空字典。
+    var stuckInfoProvider: (() -> [String: Any])?
     /// v2 参数已应用回调（新版本号），建链页据此同步模式等 UI 状态。
     var onParamsApplied: ((Int) -> Void)?
     /// 收到新指令时回调；重复 id 不会再次回调（幂等）。
@@ -229,6 +231,7 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
         onTerminated = nil
         onLinkText = nil
         onLocalStop = nil
+        stuckInfoProvider = nil
     }
 
     /// 阶段推进：8=已取网络参数，4=协商中，6=Playing，9=流程结束。
@@ -262,6 +265,7 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
         onTerminated = nil
         onLinkText = nil
         onLocalStop = nil
+        stuckInfoProvider = nil
     }
 
     private func terminate(reason: String) {
@@ -350,6 +354,7 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
             "logTail": logTailProvider?() ?? [],
         ]
         if let step = stepInfoProvider?() { envelope["step"] = step }
+        if let stuck = stuckInfoProvider?(), !stuck.isEmpty { envelope["stuck"] = stuck }
         r.httpBody = try? JSONSerialization.data(withJSONObject: envelope)
         return r
     }
@@ -453,7 +458,7 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
             banner.widthAnchor.constraint(equalTo: safe.widthAnchor, constant: -24),
             banner.heightAnchor.constraint(equalToConstant: 66)
         ])
-        display("正在连接 VPS", "尚未开始测试", "远程控制中 · 点横幅停止", .systemIndigo)
+        display("开始", "远程已连接", "点横幅停止", .systemIndigo)
     }
 
     @objc private func bannerTapped() {
@@ -464,8 +469,14 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
         }
     }
 
+    private var lastBannerText = ""
+    /// 横幅文案稳定：相同文案不重设，避免每秒轮询刷新闪烁；
+    /// 只在阶段/链路类别/卡顿状态变化时更新，不显示秒数计数。
     private func display(_ a: String, _ b: String, _ c: String, _ color: UIColor) {
-        banner.setTitle(a + "\n" + b + "\n" + c, for: .normal)
+        let text = a + "\n" + b + "\n" + c
+        guard text != lastBannerText else { return }
+        lastBannerText = text
+        banner.setTitle(text, for: .normal)
         banner.backgroundColor = color.withAlphaComponent(0.97)
     }
 
@@ -474,10 +485,7 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
         let silence = max(0, Int(now - lastOK))
         let wait = hostAge < 0 ? -1 : hostAge + silence
         let state = lastSample?["state"] ?? 0
-        let round = lastSample?["round"] ?? 0
-        let index = totalSteps > 0 ? "\(ack)/\(totalSteps)" : String(ack)
-        let time = (lastSample?["elapsed"] ?? 0) / 1000
-        var phase = "等待电脑下发指令"
+        var phase = "等待开始"
         if stage == 8 { phase = "已收到网络参数 · 等待网络交接" }
         else if stage == 4 { phase = "正在协商投屏" }
         else if stage == 6 { phase = "Playing · 投屏会话已建立" }
@@ -489,23 +497,23 @@ private final class LS6RemoteNoRedirect: NSObject, URLSessionTaskDelegate {
             case 3: phase = "写入已确认 · 等待回复"
             case 4: phase = "已收到数据 · 检查参数"
             case 5, 7:
-                if progress == 2 { phase = "本轮结束 · 准备下一轮" }
-                else if progress == 3 { phase = "测试结束 · 可回电脑查看" }
-                else { phase = "本轮结束 · 等待下一条指令" }
+                phase = progress == 3 ? "测试结束" : "本轮结束 · 准备下一轮"
             default: phase = "准备测试"
             }
-            phase = "第 \(index) 条指令 · 第 \(round) 轮 · \(phase) · \(time)s"
+        }
+        // 卡顿提醒优先显示（稳定文案，说明卡在哪、可能需要手动操作什么）。
+        if let stuck = stuckInfoProvider?(), let suggestion = stuck["suggestion"] as? String,
+           !suggestion.isEmpty {
+            display("开始", suggestion, "点横幅停止", .systemOrange)
+            return
         }
         if failures > 0 || silence >= 5 {
-            display("网络中断 · 自动重连中", phase,
-                    "距上次回传 \(silence)s · 暂存 \(queue.count) 条 · 点横幅停止", .systemOrange)
+            display("开始", "网络中断 · 自动重连中", "点横幅停止", .systemOrange)
         } else if !pathName.isEmpty {
             let ok = wait >= 0 && wait < 6
-            let line = ok ? "连接成功 · VPS 和电脑在线"
-                : (computerSeen ? "VPS 在线 · 电脑心跳中断" : "已连接 VPS · 等待电脑确认")
-            let clock = wait < 0 ? "等待心跳" : "电脑心跳 \(wait)s 前"
-            display(line, phase,
-                    "\(pathName) · \(clock) · 会话 \(Int(now - started))s · 点横幅停止",
+            let line = ok ? "远程在线"
+                : (computerSeen ? "电脑心跳中断" : "等待电脑确认")
+            display("开始", phase + " · " + line, "点横幅停止",
                     ok ? .systemTeal : .systemIndigo)
             if ok && !computerSeen {
                 UINotificationFeedbackGenerator().notificationOccurred(.success)

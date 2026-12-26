@@ -49,7 +49,24 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
     private struct LS6Plan: Codable {
         var subscribeMs = -1
         var keepWaitingOnError10 = true
-        var timeoutSeconds = 30
+        // 快速确认默认值：整轮 BLE 引导 12s（LS6 回复约 2.6s，留足余量）、
+        // BLE 连接 8s、等回复/订阅 10s；跑不通快速退出重试，不耗 30s。
+        var timeoutSeconds = 12
+        var bleConnectTimeoutSeconds = 8
+        var replyTimeoutSeconds = 10
+        enum CodingKeys: String, CodingKey {
+            case subscribeMs, keepWaitingOnError10, timeoutSeconds
+            case bleConnectTimeoutSeconds, replyTimeoutSeconds
+        }
+        init() {}
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            subscribeMs = try c.decodeIfPresent(Int.self, forKey: .subscribeMs) ?? -1
+            keepWaitingOnError10 = try c.decodeIfPresent(Bool.self, forKey: .keepWaitingOnError10) ?? true
+            timeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? 12
+            bleConnectTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .bleConnectTimeoutSeconds) ?? 8
+            replyTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .replyTimeoutSeconds) ?? 10
+        }
     }
     private var ls6Plan = LS6Plan()
     private func loadLS6Plan() {
@@ -64,7 +81,8 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
             }
             let data = try Data(contentsOf: url)
             let plan = try JSONDecoder().decode(LS6Plan.self, from: data)
-            guard (-1...5000).contains(plan.subscribeMs), (10...60).contains(plan.timeoutSeconds) else {
+            guard (-1...5000).contains(plan.subscribeMs), (5...60).contains(plan.timeoutSeconds),
+                  (3...30).contains(plan.bleConnectTimeoutSeconds), (3...30).contains(plan.replyTimeoutSeconds) else {
                 record("LS6.json 参数越界，使用默认值")
                 return
             }
@@ -122,6 +140,16 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
     private var disconnecting = false
     /// 当前 BLE 操作阶段；连接开始时设置，终止回调释放选择时清空，用于准确报告超时位置。
     private var phase = "未发起连接"
+    private var phaseSince: TimeInterval = 0
+    /// 当前阶段名与停留毫秒（远程 stuck 回传/本地卡顿提醒用）。
+    var phaseName: String { phase }
+    var phaseAgeMs: Int {
+        phaseSince > 0 ? min(3600000, max(0, Int((ProcessInfo.processInfo.systemUptime - phaseSince) * 1000))) : 0
+    }
+    private func setPhase(_ next: String) {
+        if next != phase { phaseSince = ProcessInfo.processInfo.systemUptime }
+        phase = next
+    }
     /// 本轮回复片数与字节数；开始握手时清零，仅作脱敏诊断，不保存原始通知内容。
     private var replyFragments = 0
     private var replyBytes = 0
@@ -143,9 +171,9 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
     /// 整轮连接及服务检查的总持续时间，单位秒；从 inspect 发起连接计时。
     private static let inspectionSeconds: Double = 15
     /// 主动 BLE 引导的总时间上限，单位秒；超时后只取消当前尝试，不自动重试。
-    private static let bootstrapSeconds: Double = 30
+    private static let bootstrapSeconds: Double = 12
     /// 本地订阅观察期限，单位秒；不是 CarLink 规范超时，超时只终止本次试验，不重发请求。
-    private static let subscriptionSeconds: Double = 12
+    private static let subscriptionSeconds: Double = 10
     /// 临时热点信息在应用内最多保留 90 秒，不等同于对端承诺的有效期。
     private static let credentialRetentionSeconds: Double = 90
 
@@ -288,12 +316,12 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
         foundHeadUnit = false
         inspectionFailed = false
         pendingServices.removeAll()
-        let timeout = operation == .inspect ? Self.inspectionSeconds : (ls6Wait ? Double(ls6Plan.timeoutSeconds) : Self.bootstrapSeconds)
+        let timeout = operation == .inspect ? Self.inspectionSeconds : Double(ls6Plan.timeoutSeconds)
         operationExpiresAt = ProcessInfo.processInfo.systemUptime + timeout
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.checkTimeouts() }
         watchdog = timer
         RunLoop.main.add(timer, forMode: .common)
-        phase = "建立 BLE 连接"
+        setPhase("建立 BLE 连接")
         status = "已点击设备，正在建立 BLE 连接（本轮最长 \(Int(timeout)) 秒）"
         record("向系统发起 BLE 连接；外设状态=\(peripheral.state.rawValue)")
         record("GATT 顺序：\(requestBeforeSubscription ? "先写请求再订阅（LS6 测试）" : "先订阅再写请求（LS6 V10）")")
@@ -380,8 +408,17 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
             }
             return
         }
-        if subscriptionExpiresAt > 0, now >= subscriptionExpiresAt {
-            finish("订阅回复特征超时：\(Int(Self.subscriptionSeconds)) 秒内未收到 iOS 订阅结果；网络引导未完成")
+        // 快速确认：分阶段超时，跑不通立即退出本轮（自动重试下一轮），
+        // 不等整轮上限。BLE 连接 8s、等写响应/等回复 10s（参数可远程调）。
+        let phaseAge = phaseSince > 0 ? now - phaseSince : 0
+        if phase == "建立 BLE 连接", phaseAge >= Double(ls6Plan.bleConnectTimeoutSeconds) {
+            finish("BLE 连接超时：\(ls6Plan.bleConnectTimeoutSeconds) 秒未连上，快速退出本轮")
+        } else if (phase == "等待车机网络参数" || phase == "等待 GATT 请求写响应"
+                    || phase == "发现 CarLink GATT 服务" || phase == "发现请求与回复特征"),
+                  phaseAge >= Double(ls6Plan.replyTimeoutSeconds) {
+            finish("等待回复超时：阶段=\(phase)，\(ls6Plan.replyTimeoutSeconds) 秒无进展，快速退出本轮")
+        } else if subscriptionExpiresAt > 0, now >= subscriptionExpiresAt {
+            finish("订阅回复特征超时：\(ls6Plan.replyTimeoutSeconds) 秒内未收到 iOS 订阅结果；网络引导未完成")
         } else if operationExpiresAt > 0, now >= operationExpiresAt {
             finish("蓝牙操作超时：\(phase)；尚未取得可用网络连接")
         }
@@ -424,7 +461,7 @@ final class CarLinkDiscovery: NSObject, ObservableObject {
         holdingNetwork = false
         collector = CarLinkBootstrapCollector()
         disconnecting = false
-        phase = "未发起连接"
+        setPhase("未发起连接")
         busy = false
         if hadSelection { onAttemptEnded?(receivedNetwork) }
     }
@@ -515,7 +552,7 @@ extension CarLinkDiscovery: CBCentralManagerDelegate {
         }
         bleConnectedAt = ProcessInfo.processInfo.systemUptime
         record("BLE 已连接；开始发现服务，不代表 CarLink 已配对")
-        phase = "发现 CarLink GATT 服务"
+        setPhase("发现 CarLink GATT 服务")
         status = "BLE 已连接，正在发现 CarLink 服务"
         peripheral.discoverServices([CBUUID(string: CarLinkUUID.gatt)])
     }
@@ -562,7 +599,7 @@ extension CarLinkDiscovery: CBPeripheralDelegate {
         }
         let services = peripheral.services ?? []
         guard !services.isEmpty else { finish("未发现预期 CarLink GATT 服务"); return }
-        phase = "发现请求与回复特征"
+        setPhase("发现请求与回复特征")
         status = "已发现 CarLink 服务，正在检查请求与回复特征"
         pendingServices = Set(services.map(\.uuid))
         for service in services {
@@ -655,7 +692,7 @@ extension CarLinkDiscovery: CBPeripheralDelegate {
         if let parameters = delivery.confirmSubscription() { acceptNetwork(parameters) }
         if pendingRequest != nil { writeNetworkRequest(peripheral) }
         else if !holdingNetwork {
-            phase = delivery.writeAcknowledged ? "等待车机网络参数" : "等待 GATT 请求写响应"
+            setPhase(delivery.writeAcknowledged ? "等待车机网络参数" : "等待 GATT 请求写响应")
             status = "回复订阅已确认，等待请求写响应与网络参数"
         }
     }
@@ -673,7 +710,7 @@ extension CarLinkDiscovery: CBPeripheralDelegate {
         // CoreBluetooth 管理 ATT 长写入；不把任意分段的 JSON 当成多条协议请求。
         pendingRequest = nil
         awaitingBootstrap = true
-        phase = "等待 GATT 请求写响应"
+        setPhase("等待 GATT 请求写响应")
         status = "已发送建链请求，等待车机返回网络参数"
         record("发送一次 type=\(requestKind) 网络引导请求；逻辑地址接受情况待验证")
         peripheral.writeValue(request, for: target, type: .withResponse)
@@ -681,9 +718,9 @@ extension CarLinkDiscovery: CBPeripheralDelegate {
 
     /// CoreBluetooth 的 setNotifyValue 同时支持 notify 与 indicate；不直接写系统管理的 CCCD。
     private func subscribeToReply(_ peripheral: CBPeripheral, characteristic: CBCharacteristic) {
-        subscriptionExpiresAt = ProcessInfo.processInfo.systemUptime + Self.subscriptionSeconds
-        status = "订阅车机网络引导回复（最多等待 \(Int(Self.subscriptionSeconds)) 秒）"
-        phase = "订阅网络引导回复"
+        subscriptionExpiresAt = ProcessInfo.processInfo.systemUptime + Double(ls6Plan.replyTimeoutSeconds)
+        status = "订阅车机网络引导回复（最多等待 \(ls6Plan.replyTimeoutSeconds) 秒）"
+        setPhase("订阅网络引导回复")
         record("请求订阅回复特征；notify=\(characteristic.properties.contains(.notify))，indicate=\(characteristic.properties.contains(.indicate))，当前已订阅=\(characteristic.isNotifying)")
         let descriptorSummary = characteristic.descriptors.map { $0.prefix(16).map { $0.uuid.uuidString }.joined(separator: ",") } ?? "尚未读取"
         record("回复特征的描述符缓存=[\(descriptorSummary)]；未额外读取描述符，不把空缓存当作缺少 CCCD")
@@ -701,7 +738,7 @@ extension CarLinkDiscovery: CBPeripheralDelegate {
             record("收到 GATT 写响应；仍需等待有效业务回复")
             if let parameters = delivery.confirmWrite() { acceptNetwork(parameters) }
             else {
-                phase = delivery.subscriptionAcknowledged ? "等待车机网络参数" : "订阅网络引导回复"
+                setPhase(delivery.subscriptionAcknowledged ? "等待车机网络参数" : "订阅网络引导回复")
                 status = "请求写入已确认，等待有效网络参数"
             }
         }
@@ -747,7 +784,7 @@ extension CarLinkDiscovery: CBPeripheralDelegate {
         clearDeadline()
         operationExpiresAt = 0
         subscriptionExpiresAt = 0
-        phase = "保持 BLE，准备车机 Wi-Fi"
+        setPhase("保持 BLE，准备车机 Wi-Fi")
         status = "已取得网络参数，保持 BLE 并准备加入车机网络"
         record("网络引导参数已交付：订阅状态回调=\(delivery.subscriptionAcknowledged)，有效回复可作为先请求模式的接收依据；未主动取消 BLE")
         networkBootstrap = parameters
