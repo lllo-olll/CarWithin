@@ -112,9 +112,21 @@ nextAction/stageAgeMs`；state 整数表同步 `stepMode/stepStage/stepPaused/st
 
 | 键 | 类型/范围 | 默认 | 生效通道 |
 |---|---|---|---|
-| mode | int 1–6 | 3 | 建链页模式 |
-| subscribeMs | int -1…5000 | -1 | LS6.json |
-| keepWaitingOnError10 | bool | true | LS6.json |
+| mode | int 1–6 | 3 | 建链页模式，整套同步下表参数 |
+| subscribeMs | int -1…5000 | 模式默认 | LS6.json；Agent 显式下发才覆盖模式默认，null 删除显式值恢复默认 |
+| keepWaitingOnError10 | bool | 模式默认 | LS6.json；显式优先，null 恢复默认 |
+
+六模式（V9 定义，op5/set_params 切模式整套同步，连接轮日志打印
+实际生效的模式+顺序+subscribeMs+来源）：
+
+| 模式 | 顺序 | requestKind | subscribeMs 默认 | keepWaitingOnError10 默认 |
+|---|---|---|---|---|
+| 1 先订阅·热点 | 先订阅再写 | 1002 | 0 | false |
+| 2 先订阅·直连 | 先订阅再写 | 1001 | 0 | false |
+| 3 先请求·热点 | 先写后立即订阅 | 1002 | 0 | true |
+| 4 先请求·直连 | 先写后立即订阅 | 1001 | 0 | true |
+| 5 配置实验·热点 | 先写后按 subscribeMs | 1002 | -1（不订阅） | true |
+| 6 配置实验·直连 | 先写后按 subscribeMs | 1001 | -1（不订阅） | true |
 | bootstrapTimeoutSec | int 5–60 | 12 | LS6.json timeoutSeconds（整轮 BLE 引导） |
 | bleConnectTimeoutSec | int 3–30 | 8 | LS6.json（BLE 连接快速失败） |
 | replyTimeoutSec | int 3–30 | 10 | LS6.json（等写响应/回复/订阅） |
@@ -123,7 +135,7 @@ nextAction/stageAgeMs`；state 整数表同步 `stepMode/stepStage/stepPaused/st
 | retryIntervalMs | int 200–10000 | 1000 | 自动重试间隔（每轮重试前重新扫描刷新候选，扫描计入节奏） |
 | candidateMaxAgeSec | int 3–60 | 15 | 候选最大年龄，超龄先扫描刷新再连 |
 | stuckThresholdSec | int 5–60 | 10 | 卡顿判定阈值 |
-| requestKind | int 1001/1002 | 1002 | 下一轮建链 |
+| requestKind | int 1001/1002 | 模式默认 | 下一轮建链；显式优先，null 恢复默认 |
 | comparisonDelayMs | int -1…5000 | -1 | 建链 delay |
 | stepMode | bool | false | 步进模式阶段暂停 |
 | askPin | bool | false | UserDefaults ls6AskPin |

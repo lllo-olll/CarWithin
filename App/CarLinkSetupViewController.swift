@@ -77,11 +77,20 @@ final class CarLinkSetupViewController: UITableViewController {
     private let modeLabels = ["先订阅 · 热点", "先订阅 · 直连", "先请求 · 热点（原版）", "先请求 · 直连", "配置实验 · 热点", "配置实验 · 直连"]
     private func applyLS6Mode() {
         let index = max(0, min(5, requestControl.selectedSegmentIndex))
-        discovery.requestKind = index % 2 == 0 ? 1002 : 1001
-        discovery.requestBeforeSubscription = index >= 2
-        discovery.ls6Wait = index >= 4
+        LS6RemoteParams.syncMode(index + 1)
+        let spec = LS6RemoteParams.modeSpec(index + 1)
+        // 整套同步：请求类型、GATT 顺序、配置等待、LS6.json 有效参数。
+        discovery.requestKind = LS6RemoteParams.isExplicit("requestKind")
+            ? LS6RemoteParams.int("requestKind") : spec.requestKind
+        discovery.requestBeforeSubscription = spec.requestBeforeSubscription
+        discovery.ls6Wait = spec.configWait
         UserDefaults.standard.set(index, forKey: "ls6ModeIndex")
-        discovery.recordNetworkStep("[LS6 V13] 模式" + String(index + 1) + " · " + modeLabels[index])
+        LS6RemoteParams.sideEffects() // LS6.json 写有效 subscribeMs/keepWaiting
+        discovery.recordNetworkStep("[LS6 V13] 模式" + String(index + 1) + " · " + modeLabels[index]
+            + "，subscribeMs=" + String(LS6RemoteParams.effectiveSubscribeMs)
+            + (LS6RemoteParams.isExplicit("subscribeMs") ? "（Agent显式）" : "（模式默认）")
+            + "，keepWaitingOnError10=" + String(LS6RemoteParams.effectiveKeepWaitingOnError10)
+            + "，requestKind=" + String(discovery.requestKind))
     }
      // 仅改变下一轮 BLE 请求，不重发当前请求。
 
@@ -512,10 +521,23 @@ final class CarLinkSetupViewController: UITableViewController {
         remoteLastState = 1
         remoteRoundStarted = ProcessInfo.processInfo.systemUptime
         autoJoinAttempted = false
-        discovery.requestKind = command.kind
-        // delay=4999 为旧协议的先订阅兼容顺序；其余先请求并错误 10 继续等待。
-        discovery.requestBeforeSubscription = command.delay != 4999
-        discovery.ls6Wait = command.delay != 4999
+        // 本轮严格按当前模式整套参数（V9 六模式），不再被旧协议 delay
+        // 写死成先请求+配置等待——那会让模式 1 也 subscribeMs=-1 不订阅，
+        // 平板 Notify 回复永远收不到（实测 10.89s 超时）。
+        requestControl.selectedSegmentIndex = LS6RemoteParams.int("mode") - 1
+        applyLS6Mode()
+        if command.delay == 4999 {
+            // 旧协议兼容：显式要求先订阅顺序时才覆盖模式顺序。
+            discovery.requestBeforeSubscription = false
+            discovery.ls6Wait = false
+        }
+        discovery.recordNetworkStep("[LS6-Remote] 本轮生效：模式=" + String(LS6RemoteParams.int("mode"))
+            + "，顺序=" + (discovery.requestBeforeSubscription ? "先写请求再订阅" : "先订阅再写请求")
+            + "，configWait=" + String(discovery.ls6Wait)
+            + "，subscribeMs=" + String(LS6RemoteParams.effectiveSubscribeMs)
+            + (LS6RemoteParams.isExplicit("subscribeMs") ? "（Agent显式）" : "（模式默认）")
+            + "，keepWaitingOnError10=" + String(LS6RemoteParams.effectiveKeepWaitingOnError10)
+            + "，requestKind=" + String(discovery.requestKind))
         prepareConnection(target)
         if !discovery.busy {
             // 未真正发起（如候选失效）：快速重试，不等卡顿阈值。
@@ -719,8 +741,9 @@ final class CarLinkSetupViewController: UITableViewController {
             } else {
                 remoteVehicle = displayedDevices.max(by: { $0.rssi < $1.rssi })
             }
-        case 5: // 切换模式 1...6
+        case 5: // 切换模式 1...6：写入参数仓整套同步，防下一轮/参数应用回退旧模式
             guard !discovery.busy, !joining, (1...6).contains(command.mode) else { return }
+            LS6RemoteParams.apply(["mode": command.mode])
             requestControl.selectedSegmentIndex = command.mode - 1
             applyLS6Mode()
         case 6: // 诊断摘要：快照已随回传发送，日志留痕

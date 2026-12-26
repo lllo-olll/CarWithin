@@ -39,6 +39,41 @@ enum LS6RemoteParams {
         "autoRetry": true,
     ]
 
+    /// V9 六模式定义（唯一真相源）：远程切模式必须整套同步，
+    /// 不能只改模式号、残留上一模式的 subscribeMs/顺序。
+    /// 1/2 先订阅，3/4 先写请求后立即订阅，5/6 先写后按 subscribeMs
+    /// 配置实验（-1 不订阅、0 立即、1–5000 延迟）；单数热点 1002、双数直连 1001。
+    struct ModeSpec {
+        let requestKind: Int
+        let requestBeforeSubscription: Bool
+        let configWait: Bool // ls6Wait：订阅时机由 subscribeMs 决定（模式 5/6）
+        let subscribeMs: Int
+        let keepWaitingOnError10: Bool
+    }
+    static func modeSpec(_ mode: Int) -> ModeSpec {
+        switch mode {
+        case 1: return ModeSpec(requestKind: 1002, requestBeforeSubscription: false, configWait: false, subscribeMs: 0, keepWaitingOnError10: false)
+        case 2: return ModeSpec(requestKind: 1001, requestBeforeSubscription: false, configWait: false, subscribeMs: 0, keepWaitingOnError10: false)
+        case 3: return ModeSpec(requestKind: 1002, requestBeforeSubscription: true, configWait: false, subscribeMs: 0, keepWaitingOnError10: true)
+        case 4: return ModeSpec(requestKind: 1001, requestBeforeSubscription: true, configWait: false, subscribeMs: 0, keepWaitingOnError10: true)
+        case 5: return ModeSpec(requestKind: 1002, requestBeforeSubscription: true, configWait: true, subscribeMs: -1, keepWaitingOnError10: true)
+        default: return ModeSpec(requestKind: 1001, requestBeforeSubscription: true, configWait: true, subscribeMs: -1, keepWaitingOnError10: true)
+        }
+    }
+    /// Agent 是否显式下发过该键（参数仓只存显式值，默认值不在仓内）。
+    /// 显式值优先于模式默认；切模式不清除显式值，日志会注明来源。
+    static func isExplicit(_ key: String) -> Bool { all[key] != nil }
+    static var effectiveSubscribeMs: Int {
+        isExplicit("subscribeMs") ? int("subscribeMs") : modeSpec(int("mode")).subscribeMs
+    }
+    static var effectiveKeepWaitingOnError10: Bool {
+        isExplicit("keepWaitingOnError10") ? bool("keepWaitingOnError10")
+            : modeSpec(int("mode")).keepWaitingOnError10
+    }
+    static var effectiveRequestKind: Int {
+        isExplicit("requestKind") ? int("requestKind") : modeSpec(int("mode")).requestKind
+    }
+
     static var version: Int { UserDefaults.standard.integer(forKey: versionKey) }
 
     static var all: [String: Any] {
@@ -64,7 +99,9 @@ enum LS6RemoteParams {
     static func apply(_ incoming: [String: Any], serverVersion: Int? = nil) -> Int {
         var merged = all
         for (key, value) in incoming {
-            if let range = intRanges[key], let n = value as? NSNumber {
+            if value is NSNull {
+                merged.removeValue(forKey: key) // null 删除显式值，恢复模式默认
+            } else if let range = intRanges[key], let n = value as? NSNumber {
                 merged[key] = min(range.upperBound, max(range.lowerBound, n.intValue))
             } else if boolDefaults[key] != nil, let n = value as? NSNumber {
                 merged[key] = n.boolValue
@@ -81,6 +118,17 @@ enum LS6RemoteParams {
         return next
     }
 
+    /// 本地 UI 切模式时同步参数仓 mode（不 bump 版本），保证
+    /// effective* 与界面模式一致，不残留旧模式有效值。
+    static func syncMode(_ mode: Int) {
+        guard int("mode") != mode else { return }
+        var merged = all
+        merged["mode"] = mode
+        if let data = try? JSONSerialization.data(withJSONObject: merged) {
+            UserDefaults.standard.set(data, forKey: storeKey)
+        }
+    }
+
     @discardableResult
     static func reset() -> Int {
         UserDefaults.standard.removeObject(forKey: storeKey)
@@ -93,8 +141,10 @@ enum LS6RemoteParams {
     /// 参数生效通道：LS6.json / UserDefaults / 环境变量（Rust 协议库读取）。
     static func sideEffects() {
         let plan: [String: Any] = [
-            "subscribeMs": int("subscribeMs"),
-            "keepWaitingOnError10": bool("keepWaitingOnError10"),
+            // 写有效值（显式优先、否则模式默认）：切模式后 LS6.json
+            // 立即整套同步，不残留上一模式的 subscribeMs=-1。
+            "subscribeMs": effectiveSubscribeMs,
+            "keepWaitingOnError10": effectiveKeepWaitingOnError10,
             "timeoutSeconds": int("bootstrapTimeoutSec"),
             "bleConnectTimeoutSeconds": int("bleConnectTimeoutSec"),
             "replyTimeoutSeconds": int("replyTimeoutSec"),
