@@ -80,6 +80,7 @@ else
 "$work/make-placeholder" "$upstream/kotlin/clink/src/main/resources/qiyuan-placeholder-1280x640.h264" \
     "$upstream/kotlin/clink/src/main/resources/qiyuan-live-1280x640.h264"
 fi
+python3 "$root/Tools/patch_carlink_auth.py" "$upstream"
 python3 "$root/Tools/patch_carlink_shutdown.py" "$upstream"
 python3 "$root/Tools/patch_carlink_control.py" "$upstream"
 python3 "$root/Tools/patch_carlink_display.py" "$upstream"

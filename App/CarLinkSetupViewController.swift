@@ -56,7 +56,7 @@ final class CarLinkSetupViewController: UITableViewController {
         discovery.requestBeforeSubscription = index >= 2
         discovery.ls6Wait = index >= 4
         UserDefaults.standard.set(index, forKey: "ls6ModeIndex")
-        discovery.recordNetworkStep("[LS6 V10] 模式" + String(index + 1) + " · " + modeLabels[index])
+        discovery.recordNetworkStep("[LS6 V11] 模式" + String(index + 1) + " · " + modeLabels[index])
     }
      // 仅改变下一轮 BLE 请求，不重发当前请求。
 
@@ -83,7 +83,7 @@ final class CarLinkSetupViewController: UITableViewController {
             ? 2 : min(5, max(0, UserDefaults.standard.integer(forKey: "ls6ModeIndex")))
         requestControl.addTarget(self, action: #selector(requestChanged), for: .valueChanged)
         applyLS6Mode()
-        discovery.recordNetworkStep("LS6 V10，实际蓝牙顺序见本轮 GATT 日志")
+        discovery.recordNetworkStep("LS6 V11，实际蓝牙顺序见本轮 GATT 日志")
         // @Published 在赋值前通知；下一轮主队列读取，避免表格显示旧状态。
         discovery.$status.sink { [weak self] _ in self?.refreshSoon() }.store(in: &observations)
         // RSSI 重复广播不改变可选设备，避免 reloadData 取消正在进行的行点击。
@@ -201,7 +201,7 @@ final class CarLinkSetupViewController: UITableViewController {
         let ls6AskPin = UserDefaults.standard.object(forKey: "ls6AskPin") == nil
             || UserDefaults.standard.bool(forKey: "ls6AskPin")
         let ls6HasTrust = root.map { CarLinkPairingStore.hasStoredPeer(root: $0, vehicleID: device.id) } ?? false
-        discovery.recordNetworkStep("[LS6 V10 认证诊断] 本地信任记录存在=\(ls6HasTrust)，强制询问连接码=\(ls6AskPin)")
+        discovery.recordNetworkStep("[LS6 V11 认证诊断] 本地信任记录存在=\(ls6HasTrust)，强制询问连接码=\(ls6AskPin)")
         if !ls6AskPin, ls6HasTrust {
             discovery.recordNetworkStep("已有本地车机信任候选，先尝试协议快速认证；若对端要求连接码仍弹窗输入")
             discovery.requestNetwork(device)

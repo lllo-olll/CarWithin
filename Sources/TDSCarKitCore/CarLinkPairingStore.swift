@@ -47,17 +47,9 @@ public enum CarLinkPairingStore {
         if files.fileExists(atPath: identity.path), !files.fileExists(atPath: destination.path) {
             try files.copyItem(at: identity, to: destination)
         }
-        let peer = result.appendingPathComponent("peer.bin")
-        if !files.fileExists(atPath: peer.path) {
-            // 只迁移唯一历史公钥作为快速认证候选；多个不同车机记录时不能替用户选取。
-            let records = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-                .filter { $0.lastPathComponent.hasPrefix("peer-") && $0.pathExtension == "bin" }
-            let keys = Set(records.compactMap { try? Data(contentsOf: $0) }.filter { $0.count == 64 })
-            if keys.count == 1, let key = keys.first {
-                try key.write(to: peer, options: .atomic)
-                try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: peer.path)
-            }
-        }
+        // LS6 V11：不再把历史全局 peer 公钥迁移进车机目录。信任按 BLE 车机标识
+        // 分键存储；旧全局记录可能来自另一台接收端（如平板 MiAuto），迁移会让
+        // 本车机收到不属于它的快速认证并被拒。旧记录直接失效，首次连接走连接码。
         return result
     }
 }

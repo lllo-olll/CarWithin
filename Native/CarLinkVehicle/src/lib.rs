@@ -126,7 +126,7 @@ impl PinProvider for Events {
 impl ClinkListener for Events {
     // 只输出协议库固定的媒体状态；不导出原始帧、音频、SSID 或配对内容。
     fn diagnostic(&self, message: &str) {
-        if message.starts_with("rtp ") || message.starts_with("video ") || message.starts_with("shutdown ") || message.starts_with("control ") || message.starts_with("frame record_skipped ") {
+        if message.starts_with("rtp ") || message.starts_with("video ") || message.starts_with("shutdown ") || message.starts_with("control ") || message.starts_with("frame record_skipped ") || message.starts_with("auth ") || message.starts_with("negotiation ") {
             self.diagnostic(format!("媒体诊断：{}", message.chars().take(200).collect::<String>()));
         }
     }
